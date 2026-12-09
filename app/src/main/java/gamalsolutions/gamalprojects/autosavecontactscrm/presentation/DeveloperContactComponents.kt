@@ -52,7 +52,9 @@ object DeveloperContactInfo {
     const val NAME_EN = "Eng. Gamal Al-Maqtari"
     const val ROLE_AR = "مطور تطبيقات Native Android"
     const val ROLE_EN = "Native Android Developer"
-    const val EMAIL = "gamalalmaqtary6838@gmail.com"
+    const val EMAIL = "applicationsdeveloper6838@gmail.com"
+    const val PHONE_DISPLAY = "+967774440982"
+    const val PHONE_DIGITS = "967774440982"
     const val WHATSAPP_USERNAME = "@GamalAlhwish"
     const val WHATSAPP_HANDLE = "GamalAlhwish"
     const val WHATSAPP_URL = "https://wa.me/$WHATSAPP_HANDLE"
@@ -63,6 +65,7 @@ object DeveloperContactInfo {
                 appendLine("$COMPANY_AR ($COMPANY_EN)")
                 appendLine("$NAME_AR — $ROLE_AR")
                 appendLine("تطبيق AutoSave Contacts CRM")
+                appendLine("رقم التواصل: $PHONE_DISPLAY")
                 appendLine("البريد الإلكتروني: $EMAIL")
                 appendLine("مستخدم الواتساب: $WHATSAPP_USERNAME")
                 append("رابط واتساب المباشر: $WHATSAPP_URL")
@@ -72,6 +75,7 @@ object DeveloperContactInfo {
                 appendLine("$COMPANY_EN ($COMPANY_AR)")
                 appendLine("$NAME_EN — $ROLE_EN")
                 appendLine("AutoSave Contacts CRM")
+                appendLine("Contact Phone: $PHONE_DISPLAY")
                 appendLine("Email: $EMAIL")
                 appendLine("WhatsApp: $WHATSAPP_USERNAME")
                 append("WhatsApp Link: $WHATSAPP_URL")
@@ -185,6 +189,22 @@ object DeveloperContactInfo {
         }
     }
 
+    fun dialPhone(context: Context, language: AppLanguage) {
+        val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$PHONE_DISPLAY")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(dialIntent)
+        } catch (_: Exception) {
+            copyValue(
+                context = context,
+                label = trText(language, "رقم التواصل", "Contact Phone"),
+                value = PHONE_DISPLAY,
+                language = language
+            )
+        }
+    }
+
     fun saveToPhoneContacts(context: Context, language: AppLanguage) {
         val displayName = trText(language, NAME_AR, NAME_EN)
         val company = trText(language, "$COMPANY_AR — $COMPANY_EN", COMPANY_EN)
@@ -194,11 +214,13 @@ object DeveloperContactInfo {
             putExtra(ContactsContract.Intents.Insert.NAME, displayName)
             putExtra(ContactsContract.Intents.Insert.COMPANY, company)
             putExtra(ContactsContract.Intents.Insert.JOB_TITLE, role)
+            putExtra(ContactsContract.Intents.Insert.PHONE, PHONE_DISPLAY)
+            putExtra(ContactsContract.Intents.Insert.PHONE_TYPE, ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE)
             putExtra(ContactsContract.Intents.Insert.EMAIL, EMAIL)
             putExtra(ContactsContract.Intents.Insert.EMAIL_TYPE, ContactsContract.CommonDataKinds.Email.TYPE_WORK)
             putExtra(
                 ContactsContract.Intents.Insert.NOTES,
-                "$COMPANY_EN | WhatsApp: $WHATSAPP_USERNAME ($WHATSAPP_URL)"
+                "$COMPANY_EN | Phone: $PHONE_DISPLAY | WhatsApp: $WHATSAPP_USERNAME ($WHATSAPP_URL)"
             )
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -226,12 +248,20 @@ fun DeveloperContactCard(modifier: Modifier = Modifier) {
     val whatsappGreen = Color(0xFF10B981)
 
     var emailCopied by remember { mutableStateOf(false) }
+    var phoneCopied by remember { mutableStateOf(false) }
     var whatsappCopied by remember { mutableStateOf(false) }
 
     LaunchedEffect(emailCopied) {
         if (emailCopied) {
             delay(1800)
             emailCopied = false
+        }
+    }
+
+    LaunchedEffect(phoneCopied) {
+        if (phoneCopied) {
+            delay(1800)
+            phoneCopied = false
         }
     }
 
@@ -377,6 +407,37 @@ fun DeveloperContactCard(modifier: Modifier = Modifier) {
                 )
 
                 Spacer(modifier = Modifier.height(14.dp))
+
+                // Contact Phone Visible & Selectable Channel Row
+                DeveloperChannelItemCard(
+                    title = tr("رقم التواصل والدعم", "Contact & Support Phone"),
+                    value = DeveloperContactInfo.PHONE_DISPLAY,
+                    icon = Icons.Default.Call,
+                    accentColor = primary,
+                    isCopied = phoneCopied,
+                    cardTag = "developer_phone_card",
+                    valueTag = "developer_phone_text",
+                    copyButtonTag = "copy_developer_phone_button",
+                    openButtonTag = "dial_developer_phone_button",
+                    copyDescription = tr("نسخ رقم التواصل", "Copy contact phone"),
+                    openDescription = tr("الاتصال بالرقم", "Call phone number"),
+                    onOpen = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        DeveloperContactInfo.dialPhone(context, appLanguage)
+                    },
+                    onCopy = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        DeveloperContactInfo.copyValue(
+                            context = context,
+                            label = trText(appLanguage, "رقم التواصل", "Contact Phone"),
+                            value = DeveloperContactInfo.PHONE_DISPLAY,
+                            language = appLanguage
+                        )
+                        phoneCopied = true
+                    }
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
 
                 // Email Visible & Selectable Channel Row
                 DeveloperChannelItemCard(

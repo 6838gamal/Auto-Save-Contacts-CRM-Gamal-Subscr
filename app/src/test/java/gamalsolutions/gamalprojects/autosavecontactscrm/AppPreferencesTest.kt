@@ -63,7 +63,9 @@ class AppPreferencesTest {
 
     @Test
     fun developerContactInfo_containsVisibleEmailAndWhatsAppHandle() {
-        assertEquals("gamalalmaqtary6838@gmail.com", DeveloperContactInfo.EMAIL)
+        assertEquals("applicationsdeveloper6838@gmail.com", DeveloperContactInfo.EMAIL)
+        assertEquals("+967774440982", DeveloperContactInfo.PHONE_DISPLAY)
+        assertEquals("967774440982", DeveloperContactInfo.PHONE_DIGITS)
         assertEquals("@GamalAlhwish", DeveloperContactInfo.WHATSAPP_USERNAME)
         assertEquals("https://wa.me/GamalAlhwish", DeveloperContactInfo.WHATSAPP_URL)
         assertEquals("جمال للحلول التقنية", DeveloperContactInfo.COMPANY_AR)
@@ -72,13 +74,15 @@ class AppPreferencesTest {
         val shareAr = DeveloperContactInfo.formatShareText(AppLanguage.ARABIC)
         assertTrue(shareAr.contains("جمال للحلول التقنية"))
         assertTrue(shareAr.contains("Gamal Tech Solutions"))
-        assertTrue(shareAr.contains("gamalalmaqtary6838@gmail.com"))
+        assertTrue(shareAr.contains("+967774440982"))
+        assertTrue(shareAr.contains("applicationsdeveloper6838@gmail.com"))
         assertTrue(shareAr.contains("@GamalAlhwish"))
         assertTrue(shareAr.contains("https://wa.me/GamalAlhwish"))
 
         val shareEn = DeveloperContactInfo.formatShareText(AppLanguage.ENGLISH)
         assertTrue(shareEn.contains("Gamal Tech Solutions"))
-        assertTrue(shareEn.contains("gamalalmaqtary6838@gmail.com"))
+        assertTrue(shareEn.contains("+967774440982"))
+        assertTrue(shareEn.contains("applicationsdeveloper6838@gmail.com"))
         assertTrue(shareEn.contains("@GamalAlhwish"))
         assertTrue(shareEn.contains("Eng. Gamal Al-Maqtari"))
     }

@@ -295,7 +295,7 @@ fun SubscriptionGateScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Prominent Direct Contact Highlight Banner (+967 772 920 748) above fold
+            // Prominent Direct Contact Highlight Banner (+967774440982) above fold
             Surface(
                 color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
                 shape = RoundedCornerShape(16.dp),
@@ -759,7 +759,7 @@ fun SubscriptionGateScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Admin Support & Contact Card (+967 772 920 748)
+            // Admin Support & Contact Card (+967774440982)
             Card(
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)

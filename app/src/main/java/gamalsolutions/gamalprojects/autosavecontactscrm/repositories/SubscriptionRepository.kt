@@ -156,8 +156,8 @@ class SubscriptionRepository(
         private const val KEY_PENDING_TELEMETRY_SYNC = "pending_telemetry_sync"
 
         const val FREE_CONTACTS_LIMIT = 100
-        const val ADMIN_PHONE_DISPLAY = "+967 772 920 748"
-        const val ADMIN_PHONE_DIGITS = "967772920748"
+        const val ADMIN_PHONE_DISPLAY = "+967774440982"
+        const val ADMIN_PHONE_DIGITS = "967774440982"
 
         const val MSG_CONTACT_OWNER_OFFLINE =
             "يرجى التواصل مع الإدارة لمراجعة الأمر والتحقق من الاتصال على الرقم $ADMIN_PHONE_DISPLAY"

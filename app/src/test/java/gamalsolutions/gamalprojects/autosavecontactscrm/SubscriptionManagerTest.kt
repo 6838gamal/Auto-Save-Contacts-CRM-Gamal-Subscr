@@ -602,7 +602,7 @@ class SubscriptionManagerTest {
         assertFalse(lockedVerify.isAllowed)
         assertTrue(lockedVerify.freeAccessState.isExhausted)
         assertEquals(100, lockedVerify.freeAccessState.usedContacts)
-        assertTrue(lockedVerify.errorMessage.orEmpty().contains("+967 772 920 748"))
+        assertTrue(lockedVerify.errorMessage.orEmpty().contains("+967774440982"))
 
         // Wrong code does not unlock
         val badCode = repo.activateSubscriptionCode(context, "WRONG-CODE")

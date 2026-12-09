@@ -6,9 +6,13 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import gamalsolutions.gamalprojects.autosavecontactscrm.MainActivity
+import gamalsolutions.gamalprojects.autosavecontactscrm.R
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.AppPreferences
 
 object NotificationHelper {
@@ -17,6 +21,22 @@ object NotificationHelper {
     private const val CHANNEL_FOREGROUND_SERVICE = "channel_foreground_service"
     private const val NOTIFICATION_ID_EVENT = 101
     const val NOTIFICATION_ID_FOREGROUND = 102
+    private const val BRAND_NOTIFICATION_COLOR = 0xFF0C182E.toInt()
+
+    private fun loadAppLargeIcon(context: Context): Bitmap? {
+        return try {
+            val drawable = ContextCompat.getDrawable(context, R.mipmap.ic_launcher) ?: return null
+            val width = drawable.intrinsicWidth.takeIf { it > 0 } ?: 192
+            val height = drawable.intrinsicHeight.takeIf { it > 0 } ?: 192
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            drawable.setBounds(0, 0, canvas.width, canvas.height)
+            drawable.draw(canvas)
+            bitmap
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     fun createNotificationChannels(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -67,12 +87,16 @@ object NotificationHelper {
         )
 
         val builder = NotificationCompat.Builder(context, CHANNEL_CRM_EVENTS)
-            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setSmallIcon(R.drawable.ic_stat_autosave)
+            .setColor(BRAND_NOTIFICATION_COLOR)
             .setContentTitle(title)
             .setContentText(message)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
+            .apply {
+                loadAppLargeIcon(context)?.let { setLargeIcon(it) }
+            }
 
         val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         notificationManager.notify(NOTIFICATION_ID_EVENT, builder.build())
@@ -111,7 +135,8 @@ object NotificationHelper {
         )
 
         val notification = NotificationCompat.Builder(context, CHANNEL_FOREGROUND_SERVICE)
-            .setSmallIcon(android.R.drawable.presence_online)
+            .setSmallIcon(R.drawable.ic_stat_autosave)
+            .setColor(BRAND_NOTIFICATION_COLOR)
             .setContentTitle(title)
             .setContentText(contentText)
             .setOngoing(true)
@@ -123,6 +148,9 @@ object NotificationHelper {
             .setContentIntent(pendingIntent)
             .setCategory(Notification.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .apply {
+                loadAppLargeIcon(context)?.let { setLargeIcon(it) }
+            }
             .build()
 
         notification.flags = notification.flags or Notification.FLAG_ONGOING_EVENT or Notification.FLAG_NO_CLEAR

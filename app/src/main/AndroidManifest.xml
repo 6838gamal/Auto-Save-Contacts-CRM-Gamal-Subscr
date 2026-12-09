@@ -18,10 +18,18 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- Explicit package visibility for Android 11+ independent WhatsApp / WhatsApp Business detection -->
+    <!-- Mark telephony hardware as optional so ChromeOS/tablets are supported without lint error -->
+    <uses-feature
+        android:name="android.hardware.telephony"
+        android:required="false" />
+
+    <!-- Explicit package visibility for Android 11+ WhatsApp detection and direct sharing targets -->
     <queries>
         <package android:name="com.whatsapp" />
         <package android:name="com.whatsapp.w4b" />
+        <package android:name="org.telegram.messenger" />
+        <package android:name="org.thunderdog.challegram" />
+        <package android:name="com.google.android.gm" />
     </queries>
 
     <application
@@ -101,7 +109,7 @@
             android:enabled="true"
             android:exported="false">
             <intent-filter>
-                <action android:name="gamalprojects.autosavecontactscrm.akramalahmadi.ACTION_RESTART_MONITORING" />
+                <action android:name="gamalsolutions.gamalprojects.autosavecontactscrm.ACTION_RESTART_MONITORING" />
             </intent-filter>
         </receiver>
 

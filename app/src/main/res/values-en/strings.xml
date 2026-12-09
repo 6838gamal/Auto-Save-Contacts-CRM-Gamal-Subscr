@@ -1,0 +1,80 @@
+<resources>
+    <string name="app_name">AutoSave Contacts CRM</string>
+    <string name="brand_logo_desc">App Logo</string>
+
+    <!-- Screen Titles -->
+    <string name="title_splash">Loading</string>
+    <string name="title_dashboard">Dashboard</string>
+    <string name="title_saved_contacts">Saved Contacts</string>
+    <string name="title_logs">System Logs</string>
+    <string name="title_export">Export &amp; Share</string>
+    <string name="title_settings">Settings</string>
+    <string name="title_permissions">Permissions</string>
+
+    <!-- General Actions -->
+    <string name="action_save">Save</string>
+    <string name="action_edit">Edit</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_search">Search contacts...</string>
+    <string name="action_clear_all">Clear All</string>
+    <string name="action_share">Share</string>
+    <string name="action_request">Grant Permission</string>
+
+    <!-- Dashboard Stats -->
+    <string name="stat_saved_contacts">Total Contacts</string>
+    <string name="stat_latest_contact">Latest Contact</string>
+    <string name="stat_service_status">Service Status</string>
+    <string name="stat_running">Active in Background</string>
+    <string name="stat_stopped">Stopped</string>
+    <string name="service_sticky_title">Auto-Save Monitoring Active</string>
+
+    <!-- Permissions Explanations -->
+    <string name="perm_desc_contacts">Save contacts directly to the phonebook with automatic sequential naming.</string>
+    <string name="perm_desc_calls">Detect incoming and outgoing calls to capture unknown numbers automatically.</string>
+    <string name="perm_desc_sms">Read incoming SMS messages and auto-save unknown senders.</string>
+    <string name="perm_desc_notification_listener">Monitor WhatsApp notifications to capture and save new contacts automatically.</string>
+    <string name="perm_desc_accessibility">Smart screen capture for highest accuracy from chat and call screens.</string>
+    <string name="perm_desc_battery">Exclude app from battery optimizations for reliable background monitoring.</string>
+
+    <!-- Settings Items -->
+    <string name="setting_theme">App Theme</string>
+    <string name="setting_theme_dark">Dark Mode</string>
+    <string name="setting_theme_light">Light Mode</string>
+    <string name="setting_developer">Developer</string>
+    <string name="setting_developer_desc">Gamal Tech Solutions — Eng. Gamal Al-Maqtari</string>
+    <string name="setting_contact_dev">Contact Developer</string>
+    <string name="setting_privacy">Privacy Policy</string>
+    <string name="setting_feedback">Send Feedback</string>
+    <string name="setting_version">App Version</string>
+
+    <!-- Messages / Toast States -->
+    <string name="msg_empty_contacts">No saved contacts yet. Contacts will appear here automatically after calls, SMS, or WhatsApp messages.</string>
+    <string name="msg_empty_logs">Audit log is currently empty.</string>
+    <string name="msg_export_success">Contacts exported successfully.</string>
+    <string name="msg_export_empty">No contacts available to export.</string>
+    <string name="msg_edit_contact_title">Edit Contact Name</string>
+    <string name="msg_edit_contact_name_label">New contact name:</string>
+    <string name="msg_delete_confirm_title">Delete Contact</string>
+    <string name="msg_delete_confirm_desc">Are you sure you want to delete this contact? Note: This number still counts toward your plan usage and is not automatically removed from the phonebook.</string>
+    <string name="msg_perm_prompt_title">Permissions Required</string>
+    <string name="msg_perm_prompt_desc">Please grant all required permissions so auto-save monitoring and phonebook sync can work properly.</string>
+
+    <!-- Drawer Items -->
+    <string name="menu_home">Home</string>
+    <string name="menu_contacts">Saved Contacts</string>
+    <string name="menu_logs">Audit Logs</string>
+    <string name="menu_export">Export &amp; Share</string>
+    <string name="menu_permissions">Permissions</string>
+    <string name="menu_settings">Settings</string>
+
+    <!-- Subscription & Identity Strings -->
+    <string name="title_subscription_gate">Activate Subscription</string>
+    <string name="subtitle_subscription_gate">Enter your subscription code to unlock full access. Verification is bound to your device ID and IP.</string>
+    <string name="label_subscription_code">Subscription Code</string>
+    <string name="hint_subscription_code">Enter your subscription code</string>
+    <string name="action_activate_subscription">Activate &amp; Continue</string>
+    <string name="label_user_identifier">User ID</string>
+    <string name="label_user_ip">IP Address</string>
+    <string name="label_device_name">Device</string>
+</resources>

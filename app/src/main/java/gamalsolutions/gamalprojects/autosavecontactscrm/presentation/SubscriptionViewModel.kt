@@ -184,8 +184,9 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
                 .build()
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    if (repo.isDatabaseConfigured()) {
-                        viewModelScope.launch {
+                    viewModelScope.launch {
+                        _identitySnapshot.value = repo.captureIdentity(getApplication())
+                        if (repo.isDatabaseConfigured()) {
                             if (_dbConnectionStatus.value !is DbConnectionStatus.Connected) {
                                 performConnectionAndClientSync(showCheckingState = false)
                             } else {

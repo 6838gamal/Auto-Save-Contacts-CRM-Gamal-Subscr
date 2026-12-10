@@ -6,7 +6,12 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.provider.Settings
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.AppDatabase
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.UserDeviceProfileEntity
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.UserNetworkEventEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
@@ -17,6 +22,7 @@ import java.net.NetworkInterface
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 data class UserNetworkSnapshot(
     val userId: String,
@@ -37,13 +43,22 @@ object UserIdentityManager {
     private const val KEY_INSTALL_UUID = "install_uuid"
     private const val KEY_LAST_PUBLIC_IP = "last_public_ip"
     private const val KEY_LAST_LOCATION = "last_location"
+    private const val KEY_LAST_PUBLIC_IP_FETCH_AT = "last_public_ip_fetch_at"
+    private const val KEY_LAST_NETWORK_TYPE = "last_network_type"
+    private const val KEY_LAST_LOCAL_IP = "last_local_ip"
+
+    const val NETWORK_EVENT_DEBOUNCE_MS = 60_000L
+    private const val PUBLIC_IP_CACHE_TTL_MS = 5 * 60_000L
+
+    private val networkEventMutex = Mutex()
+    private val profileMutex = Mutex()
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(1500, TimeUnit.MILLISECONDS)
-            .readTimeout(1500, TimeUnit.MILLISECONDS)
-            .writeTimeout(1500, TimeUnit.MILLISECONDS)
-            .callTimeout(2000, TimeUnit.MILLISECONDS)
+            .connectTimeout(1200, TimeUnit.MILLISECONDS)
+            .readTimeout(1200, TimeUnit.MILLISECONDS)
+            .writeTimeout(1200, TimeUnit.MILLISECONDS)
+            .callTimeout(1800, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -69,8 +84,8 @@ object UserIdentityManager {
         }
     }
 
-    fun hasImmutableAndroidId(androidId: String): Boolean {
-        return androidId.isNotBlank() && androidId != "android_id_unavailable"
+    fun hasImmutableAndroidId(androidId: String?): Boolean {
+        return !androidId.isNullOrBlank() && androidId != "android_id_unavailable"
     }
 
     /**
@@ -138,10 +153,10 @@ object UserIdentityManager {
             val network = cm.activeNetwork ?: return "غير متصل"
             val caps = cm.getNetworkCapabilities(network) ?: return "غير متصل"
             when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "بيانات الهاتف"
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "شبكة سلكية"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
                 else -> "متصل"
             }
         } catch (_: Exception) {
@@ -193,10 +208,117 @@ object UserIdentityManager {
     }
 
     /**
-     * Fetches the user's real public IP address and geolocation/ISP metadata via HTTPS.
-     * Falls back to secondary IP endpoint and finally local interface IP if offline.
+     * Upserts strictly stable device identity in `user_device_profiles_table` without
+     * storing volatile network fields (network events live in `user_network_events`).
      */
-    suspend fun fetchPublicNetworkInfo(context: Context): UserNetworkSnapshot = withContext(Dispatchers.IO) {
+    suspend fun upsertIdentityProfileOnly(
+        db: AppDatabase,
+        snapshot: UserNetworkSnapshot,
+        activeCode: String? = null,
+        clearActiveCode: Boolean = false
+    ) = withContext(Dispatchers.IO) {
+        profileMutex.withLock {
+            val profileDao = db.userDeviceProfileDao()
+            val existing = profileDao.getProfile(snapshot.userId)
+            val normalizedNewCode = activeCode?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
+            val resolvedActiveCode = when {
+                clearActiveCode -> null
+                normalizedNewCode != null -> normalizedNewCode
+                else -> existing?.activeCode
+            }
+            val historySet = existing?.redeemedCodesHistory
+                ?.split(",")
+                ?.map { it.trim() }
+                ?.filter { it.isNotBlank() }
+                ?.toMutableSet()
+                ?: mutableSetOf()
+            if (normalizedNewCode != null) {
+                historySet.add(normalizedNewCode)
+            }
+            val now = snapshot.capturedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
+            val profile = UserDeviceProfileEntity(
+                userId = snapshot.userId,
+                androidId = snapshot.androidId,
+                installUuid = snapshot.installUuid,
+                deviceModel = snapshot.deviceModel,
+                osVersion = snapshot.osVersion,
+                activeCode = resolvedActiveCode,
+                redeemedCodesHistory = historySet.joinToString(","),
+                firstSeenAt = existing?.firstSeenAt ?: now,
+                lastSeenAt = now
+            )
+            profileDao.upsertProfile(profile)
+        }
+    }
+
+    /**
+     * Records a network event in `user_network_events` only if the network attributes
+     * changed relative to the latest event AND outside the 1-minute debounce window
+     * (never inserting duplicate churn within the same minute).
+     */
+    suspend fun recordNetworkEventIfChanged(context: Context): Boolean {
+        return recordNetworkEventIfChanged(
+            context = context,
+            db = AppDatabase.getDatabase(context),
+            snapshot = getCachedSnapshot(context)
+        )
+    }
+
+    suspend fun recordNetworkEventIfChanged(
+        context: Context,
+        db: AppDatabase,
+        snapshot: UserNetworkSnapshot,
+        nowMillis: Long = snapshot.capturedAt
+    ): Boolean = withContext(Dispatchers.IO) {
+        networkEventMutex.withLock {
+            val eventDao = db.userNetworkEventDao()
+            val latest = eventDao.getLatest(snapshot.userId)
+            if (latest != null) {
+                val sameNetwork = latest.publicIp == snapshot.publicIp &&
+                    latest.localIp == snapshot.localIp &&
+                    latest.networkType == snapshot.networkType &&
+                    latest.locationInfo == snapshot.locationInfo
+                if (sameNetwork) {
+                    return@withLock false
+                }
+                val withinDebounceWindow = abs(nowMillis - latest.recordedAt) < NETWORK_EVENT_DEBOUNCE_MS
+                if (withinDebounceWindow) {
+                    return@withLock false
+                }
+            }
+            eventDao.insert(
+                UserNetworkEventEntity(
+                    userId = snapshot.userId,
+                    publicIp = snapshot.publicIp,
+                    localIp = snapshot.localIp,
+                    locationInfo = snapshot.locationInfo,
+                    networkType = snapshot.networkType,
+                    recordedAt = nowMillis
+                )
+            )
+            true
+        }
+    }
+
+    /**
+     * Fetches the user's real public IP address and geolocation/ISP metadata via HTTPS.
+     * Uses a fast short-lived cache on startup when network interface/type has not changed,
+     * updates stable identity in `user_device_profiles_table` without network fields, and
+     * records a `user_network_events` row only on actual debounced network changes.
+     */
+    suspend fun fetchPublicNetworkInfo(context: Context): UserNetworkSnapshot {
+        return fetchPublicNetworkInfo(
+            context = context,
+            db = AppDatabase.getDatabase(context),
+            forceRefresh = false
+        )
+    }
+
+    suspend fun fetchPublicNetworkInfo(
+        context: Context,
+        db: AppDatabase?,
+        forceRefresh: Boolean = false
+    ): UserNetworkSnapshot = withContext(Dispatchers.IO) {
         val userId = getStableUserId(context)
         val androidId = getAndroidId(context)
         val installUuid = getOrCreateInstallUuid(context)
@@ -205,12 +327,28 @@ object UserIdentityManager {
         val osVersion = getOsVersion()
         val networkType = getNetworkType(context)
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+
+        val cachedIp = prefs.getString(KEY_LAST_PUBLIC_IP, null)?.takeIf { it.isNotBlank() }
+        val cachedLocation = prefs.getString(KEY_LAST_LOCATION, null).orEmpty()
+        val lastFetchAt = prefs.getLong(KEY_LAST_PUBLIC_IP_FETCH_AT, 0L)
+        val lastNetType = prefs.getString(KEY_LAST_NETWORK_TYPE, null)
+        val lastLocalIp = prefs.getString(KEY_LAST_LOCAL_IP, null)
+
+        val cacheIsFresh = !forceRefresh &&
+            cachedIp != null &&
+            (now - lastFetchAt) in 0L until PUBLIC_IP_CACHE_TTL_MS &&
+            lastNetType == networkType &&
+            lastLocalIp == localIp
 
         var publicIp = ""
         var locationInfo = ""
 
-        if (hasInternetConnectivity(context)) {
-            withTimeoutOrNull(2500L) {
+        if (cacheIsFresh) {
+            publicIp = cachedIp.orEmpty()
+            locationInfo = cachedLocation
+        } else if (hasInternetConnectivity(context)) {
+            withTimeoutOrNull(2000L) {
                 // Primary: ipwho.is (returns IP, country, city, ISP)
                 try {
                     val req = Request.Builder().url("https://ipwho.is/").get().build()
@@ -279,14 +417,16 @@ object UserIdentityManager {
             prefs.edit()
                 .putString(KEY_LAST_PUBLIC_IP, publicIp)
                 .putString(KEY_LAST_LOCATION, locationInfo)
+                .putLong(KEY_LAST_PUBLIC_IP_FETCH_AT, now)
+                .putString(KEY_LAST_NETWORK_TYPE, networkType)
+                .putString(KEY_LAST_LOCAL_IP, localIp)
                 .apply()
         } else {
-            val cached = prefs.getString(KEY_LAST_PUBLIC_IP, null)
-            publicIp = if (!cached.isNullOrBlank()) cached else localIp
-            locationInfo = prefs.getString(KEY_LAST_LOCATION, null).orEmpty()
+            publicIp = cachedIp ?: localIp
+            locationInfo = cachedLocation
         }
 
-        UserNetworkSnapshot(
+        val snapshot = UserNetworkSnapshot(
             userId = userId,
             androidId = androidId,
             installUuid = installUuid,
@@ -295,7 +435,15 @@ object UserIdentityManager {
             locationInfo = locationInfo,
             deviceModel = deviceModel,
             osVersion = osVersion,
-            networkType = networkType
+            networkType = networkType,
+            capturedAt = now
         )
+
+        if (db != null) {
+            upsertIdentityProfileOnly(db, snapshot)
+            recordNetworkEventIfChanged(context, db, snapshot, nowMillis = now)
+        }
+
+        snapshot
     }
 }

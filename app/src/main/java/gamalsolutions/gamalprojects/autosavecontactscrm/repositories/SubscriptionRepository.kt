@@ -5,8 +5,8 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.BuildConfig
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.AppDatabase
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.Contact
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.SettingEntity
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.SubscriptionAuditLogEntity
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.SubscriptionCodeEntity
-import gamalsolutions.gamalprojects.autosavecontactscrm.database.UserDeviceProfileEntity
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserIdentityManager
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserNetworkSnapshot
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.ClientSyncBatchRequest
@@ -136,6 +136,11 @@ data class LocalAccessDecision(
     val errorMessage: String?
 )
 
+sealed class CodeBindingDecision {
+    data class Allowed(val ipMismatchWarning: String? = null) : CodeBindingDecision()
+    data class Rejected(val reason: String, val auditStatus: String) : CodeBindingDecision()
+}
+
 class SubscriptionRepository(
     private val db: AppDatabase,
     private val apiServiceOverride: SubscriptionApiService? = null
@@ -159,16 +164,22 @@ class SubscriptionRepository(
         const val ADMIN_PHONE_DISPLAY = "+967774440982"
         const val ADMIN_PHONE_DIGITS = "967774440982"
 
+        const val AUDIT_STATUS_REJECTED_BOUND_OTHER_USER = "REJECTED_BOUND_OTHER_USER"
+        const val AUDIT_STATUS_REJECTED_DUPLICATE_DEVICE = "REJECTED_DUPLICATE_DEVICE"
+        const val AUDIT_STATUS_IP_CHANGE_WARNING = "IP_CHANGE_WARNING"
+
         const val MSG_CONTACT_OWNER_OFFLINE =
             "يرجى التواصل مع الإدارة لمراجعة الأمر والتحقق من الاتصال على الرقم $ADMIN_PHONE_DISPLAY"
         const val MSG_FREE_LIMIT_REACHED =
             "لقد وصلت إلى الحد المجاني المسموح ($FREE_CONTACTS_LIMIT جهة اتصال). يرجى إدخال كود اشتراك صحيح للمتابعة أو التواصل مع الإدارة على الرقم $ADMIN_PHONE_DISPLAY"
         const val MSG_DB_NOT_CONFIGURED =
             "يرجى التواصل مع الإدارة لمراجعة الأمر وتفعيل الاشتراك على الرقم $ADMIN_PHONE_DISPLAY"
+        const val MSG_CODE_BOUND_OTHER_DEVICE =
+            "هذا الكود مستخدم مسبقاً على جهاز آخر ولا يمكن استخدامه على هذا الجهاز."
     }
 
     private val codeDao = db.subscriptionCodeDao()
-    private val profileDao = db.userDeviceProfileDao()
+    private val auditLogDao = db.subscriptionAuditLogDao()
     private val settingDao = db.settingDao()
     private val contactDao = db.contactDao()
 
@@ -298,10 +309,100 @@ class SubscriptionRepository(
         settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, ""))
     }
 
+    /**
+     * Evaluates device binding and IP lock audit rules for a cached subscription code:
+     * - NEVER checks or rejects based on `boundIpAddress == currentIp`.
+     * - Rejects code reuse strictly when `boundUserId != currentUserId` or when
+     *   `preventDuplicatePerDevice` detects a different immutable `androidId`.
+     * - When `enforceIpLock == true` and current IP differs from recorded `boundIpAddress`,
+     *   logs a warning entry to `subscription_audit_logs_table` and STILL ACCEPTS.
+     */
+    suspend fun evaluateCodeBinding(
+        codeEntity: SubscriptionCodeEntity,
+        snapshot: UserNetworkSnapshot,
+        recordAuditLog: Boolean = true,
+        deduplicateRepeatedWarning: Boolean = false
+    ): CodeBindingDecision = withContext(Dispatchers.IO) {
+        val boundUid = codeEntity.boundUserId?.trim()?.takeIf { it.isNotBlank() }
+        if (boundUid != null && boundUid != snapshot.userId) {
+            if (recordAuditLog) {
+                auditLogDao.insertLog(
+                    SubscriptionAuditLogEntity(
+                        codeEntered = codeEntity.code,
+                        userId = snapshot.userId,
+                        ipAddress = snapshot.publicIp,
+                        deviceModel = snapshot.deviceModel,
+                        status = AUDIT_STATUS_REJECTED_BOUND_OTHER_USER,
+                        message = "رفض استخدام الكود لتطابق عدم ملكية userId (المرتبط: $boundUid، الحالي: ${snapshot.userId})"
+                    )
+                )
+            }
+            return@withContext CodeBindingDecision.Rejected(
+                reason = MSG_CODE_BOUND_OTHER_DEVICE,
+                auditStatus = AUDIT_STATUS_REJECTED_BOUND_OTHER_USER
+            )
+        }
+
+        if (codeEntity.preventDuplicatePerDevice) {
+            val boundAid = codeEntity.boundAndroidId?.trim()
+            if (UserIdentityManager.hasImmutableAndroidId(boundAid) &&
+                UserIdentityManager.hasImmutableAndroidId(snapshot.androidId) &&
+                boundAid != snapshot.androidId
+            ) {
+                if (recordAuditLog) {
+                    auditLogDao.insertLog(
+                        SubscriptionAuditLogEntity(
+                            codeEntered = codeEntity.code,
+                            userId = snapshot.userId,
+                            ipAddress = snapshot.publicIp,
+                            deviceModel = snapshot.deviceModel,
+                            status = AUDIT_STATUS_REJECTED_DUPLICATE_DEVICE,
+                            message = "رفض استخدام الكود لاختلاف معرف الجهاز (androidId) مع تفعيل منع التكرار"
+                        )
+                    )
+                }
+                return@withContext CodeBindingDecision.Rejected(
+                    reason = MSG_CODE_BOUND_OTHER_DEVICE,
+                    auditStatus = AUDIT_STATUS_REJECTED_DUPLICATE_DEVICE
+                )
+            }
+        }
+
+        var warningMessage: String? = null
+        if (codeEntity.enforceIpLock) {
+            val metadataIp = codeEntity.boundIpAddress?.trim()?.takeIf { it.isNotBlank() }
+            if (metadataIp != null && snapshot.publicIp.isNotBlank() && metadataIp != snapshot.publicIp) {
+                warningMessage =
+                    "تحذير تغيّر IP مع enforceIpLock=true (المسجل للتدقيق: $metadataIp، الحالي: ${snapshot.publicIp})؛ تم قبول التفعيل بالاعتماد على معرف الجهاز فقط."
+                if (recordAuditLog) {
+                    val latestWarning = if (deduplicateRepeatedWarning) {
+                        auditLogDao.getRecentLogsSync().firstOrNull {
+                            it.codeEntered == codeEntity.code &&
+                                it.userId == snapshot.userId &&
+                                it.status == AUDIT_STATUS_IP_CHANGE_WARNING
+                        }
+                    } else null
+                    if (latestWarning == null || latestWarning.ipAddress != snapshot.publicIp) {
+                        auditLogDao.insertLog(
+                            SubscriptionAuditLogEntity(
+                                codeEntered = codeEntity.code,
+                                userId = snapshot.userId,
+                                ipAddress = snapshot.publicIp,
+                                deviceModel = snapshot.deviceModel,
+                                status = AUDIT_STATUS_IP_CHANGE_WARNING,
+                                message = warningMessage
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        CodeBindingDecision.Allowed(ipMismatchWarning = warningMessage)
+    }
+
     suspend fun captureIdentity(context: Context): UserNetworkSnapshot = withContext(Dispatchers.IO) {
-        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context)
-        upsertUserProfile(snapshot, activeCode = null)
-        snapshot
+        UserIdentityManager.fetchPublicNetworkInfo(context, db)
     }
 
     /**
@@ -340,17 +441,28 @@ class SubscriptionRepository(
                 settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, msg))
                 return@withContext LocalAccessDecision(null, freeState, isAllowed = false, errorMessage = msg)
             }
-            if (cached.isActive && cached.isSubscribed &&
-                (cached.boundUserId.isNullOrBlank() || cached.boundUserId == snapshot.userId)
-            ) {
-                val subDeleted = settingDao.getSetting(KEY_SUB_DELETED)?.value?.toIntOrNull() ?: 0
-                val dbCount = contactDao.getContactsCountSync()
-                return@withContext LocalAccessDecision(
-                    activeInfo = cached.toActiveInfo(snapshot, currentlySaved = dbCount, storedSubDeleted = subDeleted),
-                    freeAccessState = freeState,
-                    isAllowed = true,
-                    errorMessage = null
-                )
+            if (cached.isActive && cached.isSubscribed) {
+                when (val binding = evaluateCodeBinding(cached, snapshot, recordAuditLog = true, deduplicateRepeatedWarning = true)) {
+                    is CodeBindingDecision.Allowed -> {
+                        val subDeleted = settingDao.getSetting(KEY_SUB_DELETED)?.value?.toIntOrNull() ?: 0
+                        val dbCount = contactDao.getContactsCountSync()
+                        return@withContext LocalAccessDecision(
+                            activeInfo = cached.toActiveInfo(snapshot, currentlySaved = dbCount, storedSubDeleted = subDeleted),
+                            freeAccessState = freeState,
+                            isAllowed = true,
+                            errorMessage = null
+                        )
+                    }
+                    is CodeBindingDecision.Rejected -> {
+                        settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, ""))
+                        upsertUserProfile(snapshot, activeCode = null, clearActiveCode = true)
+                        if (freeState.isExhausted) {
+                            settingDao.insertSetting(SettingEntity(KEY_SUBSCRIPTION_LOCKED, "1"))
+                            settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, binding.reason))
+                            return@withContext LocalAccessDecision(null, freeState, isAllowed = false, errorMessage = binding.reason)
+                        }
+                    }
+                }
             }
         }
 
@@ -382,13 +494,13 @@ class SubscriptionRepository(
 
     /**
      * Connects to the remote Server API (via DATABASE_URL) using the immutable device ID:
-     * 1. Captures stable device identity & public IP.
+     * 1. Captures stable device identity & debounced network event.
      * 2. Sends device check/registration + free-plan or subscription telemetry immediately.
-     * 3. Validates active subscription or checks if the admin approved a subscription on the server.
+     * 3. Validates active subscription strictly via boundUserId/androidId (never IP).
      * 4. Replays pending client updates/deletions whenever the server responds 2xx.
      */
     suspend fun verifyCurrentSession(context: Context): SessionVerifyOutcome = withContext(Dispatchers.IO) {
-        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context)
+        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context, db)
         val freeState = getFreeAccessStateSync()
         val totalContacts = contactDao.getContactsCountSync()
         val activeCodeKey = settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
@@ -405,7 +517,7 @@ class SubscriptionRepository(
         // Local expiration guard (still queries server afterwards in case admin renewed a subscription for this device)
         if (cached != null && (cached.expiresAt == null || now >= cached.expiresAt)) {
             settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, ""))
-            upsertUserProfile(snapshot, activeCode = null)
+            upsertUserProfile(snapshot, activeCode = null, clearActiveCode = true)
             effectiveActiveCodeKey = null
             effectiveCached = null
             if (freeState.isExhausted) {
@@ -420,7 +532,7 @@ class SubscriptionRepository(
             }
         } else if (cached != null && cached.maxContacts != null && cached.maxContacts > 0 && cached.usedContacts >= cached.maxContacts) {
             settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, ""))
-            upsertUserProfile(snapshot, activeCode = null)
+            upsertUserProfile(snapshot, activeCode = null, clearActiveCode = true)
             effectiveActiveCodeKey = null
             effectiveCached = null
             if (freeState.isExhausted) {
@@ -432,6 +544,25 @@ class SubscriptionRepository(
                 settingDao.insertSetting(SettingEntity(KEY_SUBSCRIPTION_LOCKED, "0"))
                 settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, ""))
                 effectiveExplicitlyLocked = false
+            }
+        } else if (cached != null) {
+            when (val binding = evaluateCodeBinding(cached, snapshot, recordAuditLog = true, deduplicateRepeatedWarning = true)) {
+                is CodeBindingDecision.Allowed -> Unit
+                is CodeBindingDecision.Rejected -> {
+                    settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, ""))
+                    upsertUserProfile(snapshot, activeCode = null, clearActiveCode = true)
+                    effectiveActiveCodeKey = null
+                    effectiveCached = null
+                    if (freeState.isExhausted) {
+                        settingDao.insertSetting(SettingEntity(KEY_SUBSCRIPTION_LOCKED, "1"))
+                        settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, binding.reason))
+                        effectiveExplicitlyLocked = true
+                    } else {
+                        settingDao.insertSetting(SettingEntity(KEY_SUBSCRIPTION_LOCKED, "0"))
+                        settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, ""))
+                        effectiveExplicitlyLocked = false
+                    }
+                }
             }
         } else if (!freeState.isExhausted) {
             if (settingDao.getSetting(KEY_SUBSCRIPTION_LOCKED)?.value == "1") {
@@ -459,22 +590,24 @@ class SubscriptionRepository(
             return@withContext outcome
         }
 
-        // Server not configured yet: allow free usage up to 100 or valid cached code
+        // Server not configured yet: allow free usage up to 100 or valid cached code (strictly by userId/androidId, never IP)
         val notConfiguredStatus = DbConnectionStatus.NotConfigured(MSG_DB_NOT_CONFIGURED)
         if (!effectiveActiveCodeKey.isNullOrBlank() &&
             effectiveCached != null && effectiveCached.isActive && effectiveCached.isSubscribed &&
-            effectiveCached.expiresAt != null && now < effectiveCached.expiresAt &&
-            (effectiveCached.boundUserId.isNullOrBlank() || effectiveCached.boundUserId == snapshot.userId)
+            effectiveCached.expiresAt != null && now < effectiveCached.expiresAt
         ) {
-            val subDeleted = settingDao.getSetting(KEY_SUB_DELETED)?.value?.toIntOrNull() ?: 0
-            return@withContext SessionVerifyOutcome(
-                activeInfo = effectiveCached.toActiveInfo(snapshot, currentlySaved = totalContacts, storedSubDeleted = subDeleted),
-                freeAccessState = freeState,
-                isAllowed = true,
-                dbStatus = notConfiguredStatus,
-                errorMessage = null,
-                isConnectionError = false
-            )
+            val binding = evaluateCodeBinding(effectiveCached, snapshot, recordAuditLog = true, deduplicateRepeatedWarning = true)
+            if (binding is CodeBindingDecision.Allowed) {
+                val subDeleted = settingDao.getSetting(KEY_SUB_DELETED)?.value?.toIntOrNull() ?: 0
+                return@withContext SessionVerifyOutcome(
+                    activeInfo = effectiveCached.toActiveInfo(snapshot, currentlySaved = totalContacts, storedSubDeleted = subDeleted),
+                    freeAccessState = freeState,
+                    isAllowed = true,
+                    dbStatus = notConfiguredStatus,
+                    errorMessage = null,
+                    isConnectionError = false
+                )
+            }
         }
 
         if (!freeState.isExhausted) {
@@ -615,7 +748,7 @@ class SubscriptionRepository(
 
                 val dbStatus = DbConnectionStatus.Connected("متصل")
                 if (connectBody != null && connectBody.valid && connectBody.isSubscribed && connectBody.isActive && connectBody.code.isNotBlank()) {
-                    val failure = validateApiStatusFlags(connectBody, 0, existingExpiresAt = cachedCode?.expiresAt)
+                    val failure = validateApiStatusFlags(connectBody, 0, existingExpiresAt = cachedCode?.expiresAt, currentUserId = snapshot.userId)
                     if (failure == null) {
                         settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, ""))
                         val info = persistActiveSubscription(connectBody.code, connectBody, snapshot, existingUsed = connectBody.usedContacts, existingExpiresAt = cachedCode?.expiresAt)
@@ -650,7 +783,12 @@ class SubscriptionRepository(
 
             if (response.isSuccessful) {
                 val body = response.body()
-                val failureReason = validateApiStatusFlags(body, cachedUsedQuota, existingExpiresAt = cachedCode?.expiresAt)
+                val failureReason = validateApiStatusFlags(
+                    body = body,
+                    localUsed = cachedUsedQuota,
+                    existingExpiresAt = cachedCode?.expiresAt,
+                    currentUserId = snapshot.userId
+                )
                 val connectedStatus = DbConnectionStatus.Connected("متصل")
                 if (body != null && failureReason == null) {
                     settingDao.insertSetting(SettingEntity(KEY_PENDING_TELEMETRY_SYNC, "0"))
@@ -658,7 +796,7 @@ class SubscriptionRepository(
                     SessionVerifyOutcome(info, effectiveFreeState, true, connectedStatus, null, false)
                 } else {
                     settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, ""))
-                    upsertUserProfile(snapshot, activeCode = null)
+                    upsertUserProfile(snapshot, activeCode = null, clearActiveCode = true)
                     if (!effectiveFreeState.isExhausted) {
                         settingDao.insertSetting(SettingEntity(KEY_SUBSCRIPTION_LOCKED, "0"))
                         settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, ""))
@@ -674,7 +812,7 @@ class SubscriptionRepository(
                 val serverErr = extractErrorMessage(response.errorBody()?.string())
                 if (response.code() in setOf(400, 403, 409, 422) && serverErr != null) {
                     settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, ""))
-                    upsertUserProfile(snapshot, activeCode = null)
+                    upsertUserProfile(snapshot, activeCode = null, clearActiveCode = true)
                     if (!effectiveFreeState.isExhausted) {
                         settingDao.insertSetting(SettingEntity(KEY_SUBSCRIPTION_LOCKED, "0"))
                         settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, ""))
@@ -697,7 +835,7 @@ class SubscriptionRepository(
         }
     }
 
-    private fun offlineFallbackOutcome(
+    private suspend fun offlineFallbackOutcome(
         snapshot: UserNetworkSnapshot,
         freeState: FreeAccessState,
         activeCodeKey: String?,
@@ -707,19 +845,19 @@ class SubscriptionRepository(
     ): SessionVerifyOutcome {
         val offlineStatus = DbConnectionStatus.Disconnected(MSG_CONTACT_OWNER_OFFLINE)
         val now = System.currentTimeMillis()
-        val validCached = if (!activeCodeKey.isNullOrBlank() && cachedCode != null &&
+        val eligibleCached = if (!activeCodeKey.isNullOrBlank() && cachedCode != null &&
             cachedCode.isActive && cachedCode.isSubscribed &&
-            (cachedCode.boundUserId.isNullOrBlank() || cachedCode.boundUserId == snapshot.userId) &&
             cachedCode.expiresAt != null && now < cachedCode.expiresAt &&
             (cachedCode.maxContacts == null || cachedCode.maxContacts <= 0 || cachedCode.usedContacts < cachedCode.maxContacts)
         ) {
-            cachedCode
+            val binding = evaluateCodeBinding(cachedCode, snapshot, recordAuditLog = true, deduplicateRepeatedWarning = true)
+            if (binding is CodeBindingDecision.Allowed) cachedCode else null
         } else {
             null
         }
-        if (validCached != null) {
+        if (eligibleCached != null) {
             return SessionVerifyOutcome(
-                activeInfo = validCached.toActiveInfo(snapshot, currentlySaved = freeState.currentlySavedContacts, storedSubDeleted = subDeleted),
+                activeInfo = eligibleCached.toActiveInfo(snapshot, currentlySaved = freeState.currentlySavedContacts, storedSubDeleted = subDeleted),
                 freeAccessState = freeState,
                 isAllowed = true,
                 dbStatus = offlineStatus,
@@ -789,7 +927,7 @@ class SubscriptionRepository(
 
     suspend fun activateSubscriptionCode(context: Context, rawCode: String): ActivationResult = withContext(Dispatchers.IO) {
         val code = rawCode.trim().uppercase()
-        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context)
+        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context, db)
         upsertUserProfile(snapshot, activeCode = null)
 
         if (code.isBlank()) {
@@ -799,8 +937,22 @@ class SubscriptionRepository(
             )
         }
 
+        // Guard strictly by boundUserId / androidId (NEVER by boundIpAddress == currentIp)
+        val existingEntity = codeDao.getCode(code)
+        if (existingEntity != null) {
+            when (val localBinding = evaluateCodeBinding(existingEntity, snapshot, recordAuditLog = true)) {
+                is CodeBindingDecision.Allowed -> Unit
+                is CodeBindingDecision.Rejected -> {
+                    return@withContext ActivationResult.Failure(
+                        reason = localBinding.reason,
+                        isConnectionError = false
+                    )
+                }
+            }
+        }
+
         val totalContacts = contactDao.getContactsCountSync()
-        val existingUsed = codeDao.getCode(code)?.usedContacts ?: 0
+        val existingUsed = existingEntity?.usedContacts ?: 0
 
         val api = resolveApiService()
             ?: return@withContext ActivationResult.Failure(
@@ -831,13 +983,40 @@ class SubscriptionRepository(
 
             if (response.isSuccessful) {
                 val body = response.body()
-                val failureReason = validateApiStatusFlags(body, existingUsed)
+                val failureReason = validateApiStatusFlags(body, existingUsed, currentUserId = snapshot.userId)
                 if (body != null && failureReason == null) {
+                    if (body.enforceIpLock == true) {
+                        val metadataIp = (existingEntity?.boundIpAddress ?: body.boundIp)?.trim()?.takeIf { it.isNotBlank() }
+                        if (metadataIp != null && snapshot.publicIp.isNotBlank() && metadataIp != snapshot.publicIp) {
+                            auditLogDao.insertLog(
+                                SubscriptionAuditLogEntity(
+                                    codeEntered = code,
+                                    userId = snapshot.userId,
+                                    ipAddress = snapshot.publicIp,
+                                    deviceModel = snapshot.deviceModel,
+                                    status = AUDIT_STATUS_IP_CHANGE_WARNING,
+                                    message = "تحذير تغيّر IP عند التفعيل مع enforceIpLock=true (المسجل: $metadataIp، الحالي: ${snapshot.publicIp})؛ تم قبول التفعيل بالاعتماد على userId فقط."
+                                )
+                            )
+                        }
+                    }
                     settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, ""))
                     val info = persistActiveSubscription(code, body, snapshot, existingUsed = existingUsed)
                     val msg = body.message.ifBlank { "تم التحقق من الخادم وتفعيل الاشتراك بنجاح." }
                     ActivationResult.Success(info, snapshot, msg)
                 } else {
+                    if (body != null && !body.boundUserId.isNullOrBlank() && body.boundUserId != snapshot.userId) {
+                        auditLogDao.insertLog(
+                            SubscriptionAuditLogEntity(
+                                codeEntered = code,
+                                userId = snapshot.userId,
+                                ipAddress = snapshot.publicIp,
+                                deviceModel = snapshot.deviceModel,
+                                status = AUDIT_STATUS_REJECTED_BOUND_OTHER_USER,
+                                message = "رفض الكود لاختلاف boundUserId (المرتبط: ${body.boundUserId}، الحالي: ${snapshot.userId})"
+                            )
+                        )
+                    }
                     ActivationResult.Failure(
                         reason = failureReason ?: "كود الاشتراك غير صحيح أو بانتظار المراجعة لدى الإدارة.",
                         isConnectionError = false
@@ -870,7 +1049,7 @@ class SubscriptionRepository(
         rawCode: String = "",
         notes: String = ""
     ): ReviewRequestResult = withContext(Dispatchers.IO) {
-        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context)
+        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context, db)
         upsertUserProfile(snapshot, activeCode = null)
         val totalContacts = contactDao.getContactsCountSync()
         val cleanCode = rawCode.trim().uppercase()
@@ -1267,9 +1446,14 @@ class SubscriptionRepository(
     private fun validateApiStatusFlags(
         body: SubscriptionApiResponse?,
         localUsed: Int,
-        existingExpiresAt: Long? = null
+        existingExpiresAt: Long? = null,
+        currentUserId: String? = null
     ): String? {
         if (body == null) return MSG_CONTACT_OWNER_OFFLINE
+        val serverBoundUserId = body.boundUserId?.trim()?.takeIf { it.isNotBlank() }
+        if (currentUserId != null && serverBoundUserId != null && serverBoundUserId != currentUserId) {
+            return MSG_CODE_BOUND_OTHER_DEVICE
+        }
         if (!body.isSubscribed) {
             return body.message.ifBlank { "لم يتم الاشتراك بعد أو الكود قيد المراجعة. يرجى التواصل مع الإدارة على $ADMIN_PHONE_DISPLAY" }
         }
@@ -1547,7 +1731,12 @@ class SubscriptionRepository(
             }
         }
         val boundUser = body.boundUserId?.ifBlank { null } ?: snapshot.userId
-        val boundIp = body.boundIp?.ifBlank { null } ?: snapshot.publicIp
+        // Audit metadata only: never evaluated for accept/reject decisions
+        val auditIp = existingEntity?.boundIpAddress?.ifBlank { null }
+            ?: body.boundIp?.ifBlank { null }
+            ?: snapshot.publicIp
+        val resolvedEnforceIpLock = body.enforceIpLock ?: existingEntity?.enforceIpLock ?: false
+        val resolvedPreventDuplicate = body.preventDuplicatePerDevice ?: existingEntity?.preventDuplicatePerDevice ?: true
         val normalizedMax = body.maxContacts?.takeIf { it > 0 } ?: existingEntity?.maxContacts?.takeIf { it > 0 }
         val effectiveUsed = maxOf(existingUsed, body.usedContacts, existingEntity?.usedContacts ?: 0)
 
@@ -1562,11 +1751,11 @@ class SubscriptionRepository(
                 isTrial = body.isTrial,
                 maxContacts = normalizedMax,
                 usedContacts = effectiveUsed,
-                enforceIpLock = false,
-                preventDuplicatePerDevice = true,
+                enforceIpLock = resolvedEnforceIpLock,
+                preventDuplicatePerDevice = resolvedPreventDuplicate,
                 boundUserId = boundUser,
                 boundAndroidId = snapshot.androidId,
-                boundIpAddress = boundIp,
+                boundIpAddress = auditIp,
                 boundDeviceModel = snapshot.deviceModel,
                 activatedAt = activatedAt,
                 expiresAt = expiresAt,
@@ -1607,7 +1796,7 @@ class SubscriptionRepository(
             activatedAt = activatedAt,
             expiresAt = expiresAt,
             boundUserId = boundUser,
-            boundIpAddress = boundIp,
+            boundIpAddress = auditIp,
             deviceModel = snapshot.deviceModel
         )
     }
@@ -1644,24 +1833,17 @@ class SubscriptionRepository(
         )
     }
 
-    private suspend fun upsertUserProfile(snapshot: UserNetworkSnapshot, activeCode: String?) {
-        val existing = profileDao.getProfile(snapshot.userId)
-        val profile = UserDeviceProfileEntity(
-            userId = snapshot.userId,
-            androidId = snapshot.androidId,
-            installUuid = snapshot.installUuid,
-            publicIp = snapshot.publicIp,
-            localIp = snapshot.localIp,
-            locationInfo = snapshot.locationInfo,
-            deviceModel = snapshot.deviceModel,
-            osVersion = snapshot.osVersion,
-            networkType = snapshot.networkType,
-            activeCode = activeCode ?: existing?.activeCode,
-            redeemedCodesHistory = existing?.redeemedCodesHistory.orEmpty(),
-            firstSeenAt = existing?.firstSeenAt ?: System.currentTimeMillis(),
-            lastSeenAt = System.currentTimeMillis()
+    private suspend fun upsertUserProfile(
+        snapshot: UserNetworkSnapshot,
+        activeCode: String?,
+        clearActiveCode: Boolean = false
+    ) {
+        UserIdentityManager.upsertIdentityProfileOnly(
+            db = db,
+            snapshot = snapshot,
+            activeCode = activeCode,
+            clearActiveCode = clearActiveCode
         )
-        profileDao.upsertProfile(profile)
     }
 
     private fun extractErrorMessage(raw: String?): String? {

@@ -60,6 +60,10 @@ data class SubscriptionCodeEntity(
     val preventDuplicatePerDevice: Boolean = true,
     val boundUserId: String? = null,
     val boundAndroidId: String? = null,
+    /**
+     * Audit & diagnostic metadata only (records public IP observed at activation/sync).
+     * MUST NEVER be used to accept or reject a subscription code.
+     */
     val boundIpAddress: String? = null,
     val boundDeviceModel: String? = null,
     val activatedAt: Long? = null,
@@ -73,16 +77,29 @@ data class UserDeviceProfileEntity(
     @PrimaryKey val userId: String,
     val androidId: String,
     val installUuid: String,
-    val publicIp: String,
-    val localIp: String,
-    val locationInfo: String = "",
     val deviceModel: String,
     val osVersion: String,
-    val networkType: String,
     val activeCode: String? = null,
     val redeemedCodesHistory: String = "",
     val firstSeenAt: Long = System.currentTimeMillis(),
     val lastSeenAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "user_network_events",
+    indices = [
+        Index(value = ["userId", "recordedAt"]),
+        Index(value = ["userId"])
+    ]
+)
+data class UserNetworkEventEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val userId: String,
+    val publicIp: String,
+    val localIp: String,
+    val locationInfo: String = "",
+    val networkType: String,
+    val recordedAt: Long = System.currentTimeMillis()
 )
 
 @Entity(tableName = "subscription_audit_logs_table")

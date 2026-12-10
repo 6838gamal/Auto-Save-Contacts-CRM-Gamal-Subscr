@@ -364,7 +364,9 @@ data class SubscriptionApiResponse(
     @Json(name = "expires_at") val expiresAt: Long? = null,
     @Json(name = "bound_user_id") val boundUserId: String? = null,
     @Json(name = "bound_ip") val boundIp: String? = null,
-    @Json(name = "device_id") val deviceId: String? = null
+    @Json(name = "device_id") val deviceId: String? = null,
+    @Json(name = "enforce_ip_lock") val enforceIpLock: Boolean? = null,
+    @Json(name = "prevent_duplicate_per_device") val preventDuplicatePerDevice: Boolean? = null
 )
 
 interface SubscriptionApiService {

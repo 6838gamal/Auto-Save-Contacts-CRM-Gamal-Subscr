@@ -107,17 +107,35 @@ interface UserDeviceProfileDao {
     @Query("SELECT * FROM user_device_profiles_table ORDER BY lastSeenAt DESC")
     fun getAllProfiles(): Flow<List<UserDeviceProfileEntity>>
 
-    @Query("SELECT * FROM user_device_profiles_table WHERE publicIp = :ip AND publicIp != '' AND publicIp != 'غير متاح (أوفلاين)' LIMIT 1")
-    suspend fun getProfileByIp(ip: String): UserDeviceProfileEntity?
+    @Query("SELECT * FROM user_device_profiles_table ORDER BY lastSeenAt DESC")
+    suspend fun getAllProfilesSync(): List<UserDeviceProfileEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertProfile(profile: UserDeviceProfileEntity)
 }
 
 @Dao
+interface UserNetworkEventDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(event: UserNetworkEventEntity): Long
+
+    @Query("SELECT * FROM user_network_events WHERE userId = :userId ORDER BY recordedAt DESC, id DESC LIMIT 1")
+    suspend fun getLatest(userId: String): UserNetworkEventEntity?
+
+    @Query("SELECT * FROM user_network_events WHERE userId = :userId ORDER BY recordedAt DESC, id DESC")
+    fun getHistory(userId: String): Flow<List<UserNetworkEventEntity>>
+
+    @Query("SELECT * FROM user_network_events WHERE userId = :userId ORDER BY recordedAt DESC, id DESC")
+    suspend fun getHistorySync(userId: String): List<UserNetworkEventEntity>
+}
+
+@Dao
 interface SubscriptionAuditLogDao {
     @Query("SELECT * FROM subscription_audit_logs_table ORDER BY timestamp DESC LIMIT 100")
     fun getRecentLogs(): Flow<List<SubscriptionAuditLogEntity>>
+
+    @Query("SELECT * FROM subscription_audit_logs_table ORDER BY timestamp DESC LIMIT 100")
+    suspend fun getRecentLogsSync(): List<SubscriptionAuditLogEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertLog(log: SubscriptionAuditLogEntity)

@@ -25,6 +25,7 @@ object NotificationHelper {
     private fun loadAppLargeIcon(context: Context): Bitmap? {
         return try {
             BitmapFactory.decodeResource(context.resources, R.drawable.ic_notif_large)
+                ?: BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
         } catch (_: Exception) {
             null
         }

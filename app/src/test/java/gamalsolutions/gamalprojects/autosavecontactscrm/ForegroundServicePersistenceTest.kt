@@ -48,6 +48,10 @@ class ForegroundServicePersistenceTest {
         assertNotNull(notification.getLargeIcon())
         assertNotNull(androidx.core.content.ContextCompat.getDrawable(context, R.mipmap.ic_launcher))
         assertNotNull(androidx.core.content.ContextCompat.getDrawable(context, R.mipmap.ic_launcher_round))
+        assertNotNull(androidx.core.content.ContextCompat.getDrawable(context, R.drawable.ic_launcher_foreground))
+        assertNotNull(androidx.core.content.ContextCompat.getDrawable(context, R.drawable.ic_launcher_background))
+        assertNotNull(androidx.core.content.ContextCompat.getDrawable(context, R.drawable.ic_launcher_monochrome))
+        assertNotNull(androidx.core.content.ContextCompat.getDrawable(context, R.drawable.ic_stat_autosave))
 
         NotificationHelper.showNotification(context, "عميل جديد", "+967774440982")
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager

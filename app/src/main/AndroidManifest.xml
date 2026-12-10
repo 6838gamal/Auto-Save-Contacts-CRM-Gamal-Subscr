@@ -63,6 +63,7 @@
             android:enabled="true"
             android:exported="false"
             android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round"
             android:stopWithTask="false"
             android:foregroundServiceType="specialUse">
             <property
@@ -74,6 +75,7 @@
         <service
             android:name=".services.NotificationListenerServiceImpl"
             android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round"
             android:label="مراقبة إشعارات واتساب والأعمال (AutoSave)"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
             android:exported="true">
@@ -86,6 +88,7 @@
         <service
             android:name=".services.ContactAccessibilityService"
             android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
             android:label="نظام التقاط الأرقام الذكي (AutoSave)"
             android:exported="true">
@@ -101,7 +104,9 @@
         <receiver
             android:name=".receivers.BootReceiver"
             android:enabled="true"
-            android:exported="true">
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
@@ -112,7 +117,9 @@
         <receiver
             android:name=".receivers.ServiceRestartReceiver"
             android:enabled="true"
-            android:exported="false">
+            android:exported="false"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round">
             <intent-filter>
                 <action android:name="gamalsolutions.gamalprojects.autosavecontactscrm.ACTION_RESTART_MONITORING" />
             </intent-filter>
@@ -121,7 +128,9 @@
         <receiver
             android:name=".receivers.CallReceiver"
             android:enabled="true"
-            android:exported="true">
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round">
             <intent-filter>
                 <action android:name="android.intent.action.PHONE_STATE" />
                 <action android:name="android.intent.action.NEW_OUTGOING_CALL" />
@@ -132,6 +141,8 @@
             android:name=".receivers.SmsReceiver"
             android:enabled="true"
             android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round"
             android:permission="android.permission.BROADCAST_SMS">
             <intent-filter android:priority="999">
                 <action android:name="android.provider.Telephony.SMS_RECEIVED" />
@@ -143,7 +154,9 @@
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
             android:exported="false"
-            android:grantUriPermissions="true">
+            android:grantUriPermissions="true"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round">
             <meta-data
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />

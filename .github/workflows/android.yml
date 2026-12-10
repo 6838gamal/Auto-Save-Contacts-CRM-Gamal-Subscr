@@ -62,6 +62,76 @@ jobs:
         run: gradle assembleRelease
 
       # ═══════════════════════════════════════════════════════
+      # 3.5) محاذاة وتوقيع الـ APK
+      # ═══════════════════════════════════════════════════════
+      - name: 🔐 Align & Sign Release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "════════════════════════════════════════════"
+          echo "   محاذاة وتوقيع ملف APK للإصدار"
+          echo "════════════════════════════════════════════"
+
+          UNSIGNED_APK=$(find app/build/outputs/apk/release -name "*-unsigned.apk" | head -1)
+          if [ -z "$UNSIGNED_APK" ]; then
+            echo "❌ لم يتم العثور على APK غير موقّع"
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS=$(find "$SDK_ROOT/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          if [ -z "$BUILD_TOOLS" ]; then
+            echo "❌ لم يتم العثور على Android build-tools"
+            exit 1
+          fi
+          echo "🛠️ Build Tools: $BUILD_TOOLS"
+
+          ALIGNED_APK="/tmp/app-release-aligned.apk"
+          SIGNED_APK="app/build/outputs/apk/release/app-release.apk"
+          KEYSTORE_FILE="/tmp/signing-keystore.jks"
+
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "✅ استخدام مفتاح الإصدار من GitHub Secrets"
+            echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$KEYSTORE_FILE"
+            SIGN_MODE="production"
+          elif [ -f "debug.keystore.base64" ]; then
+            echo "⚠️ لم تُعيَّن أسرار KEYSTORE_BASE64 في GitHub؛ سيتم التوقيع بمفتاح التطوير الثابت في المستودع"
+            tr -d '\n\r ' < debug.keystore.base64 | base64 -d > "$KEYSTORE_FILE"
+            STORE_PASSWORD="android"
+            KEY_ALIAS="androiddebugkey"
+            KEY_PASSWORD="android"
+            SIGN_MODE="fallback_repo"
+          else
+            echo "⚠️ لم يتم العثور على keystore؛ سيتم إنشاء مفتاح توقيع مؤقت"
+            keytool -genkeypair -v -keystore "$KEYSTORE_FILE" -storepass "android" -alias "release" -keypass "android" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Gamal Tech Solutions,O=Gamal Solutions,C=YE"
+            STORE_PASSWORD="android"
+            KEY_ALIAS="release"
+            KEY_PASSWORD="android"
+            SIGN_MODE="ephemeral"
+          fi
+
+          echo "SIGN_MODE=$SIGN_MODE" >> "$GITHUB_ENV"
+
+          "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE_FILE" \
+            --ks-pass "pass:$STORE_PASSWORD" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASSWORD" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "$BUILD_TOOLS/apksigner" verify --verbose "$SIGNED_APK"
+          rm -f "$UNSIGNED_APK" "$ALIGNED_APK" "$KEYSTORE_FILE"
+          echo "✅ تم إنشاء وتوقيع: $SIGNED_APK"
+
+      # ═══════════════════════════════════════════════════════
       # 4) فحص المصادر المولّدة (BuildConfig + secrets.xml)
       # ═══════════════════════════════════════════════════════
       - name: 🔍 Verify generated sources
@@ -154,7 +224,7 @@ jobs:
         if: always()
         run: |
           echo "════════════════════════════════════════════"
-          echo "   ملخص التحقق من DATABASE_URL"
+          echo "   ملخص التحقق من DATABASE_URL والتوقيع"
           echo "════════════════════════════════════════════"
           echo ""
           echo "| المرحلة              | الحالة |"
@@ -200,6 +270,16 @@ jobs:
             fi
           fi
 
+          if [ "${SIGN_MODE:-}" = "production" ]; then
+            echo "| APK Signing          | ✅ (Release Keystore) |"
+          elif [ "${SIGN_MODE:-}" = "fallback_repo" ]; then
+            echo "| APK Signing          | ✅ (Fallback Keystore) |"
+          elif [ "${SIGN_MODE:-}" = "ephemeral" ]; then
+            echo "| APK Signing          | ⚠️ (Temporary Key) |"
+          else
+            echo "| APK Signing          | ❌ |"
+          fi
+
       # ═══════════════════════════════════════════════════════
       # 7) رفع الـ APK
       # ═══════════════════════════════════════════════════════
@@ -207,4 +287,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: app-release
-          path: app/build/outputs/apk/release/*.apk
+          path: app/build/outputs/apk/release/app-release.apk

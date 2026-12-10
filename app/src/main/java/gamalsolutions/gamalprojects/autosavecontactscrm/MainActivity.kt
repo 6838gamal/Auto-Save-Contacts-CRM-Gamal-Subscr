@@ -1,5 +1,8 @@
 package gamalsolutions.gamalprojects.autosavecontactscrm
 
+import android.app.ActivityManager
+import android.graphics.BitmapFactory
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -17,6 +20,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        applyCustomTaskDescription()
 
         crmViewModel = ViewModelProvider(this)[CrmViewModel::class.java]
 
@@ -26,6 +30,26 @@ class MainActivity : ComponentActivity() {
                     AutoSaveCrmApp(viewModel = crmViewModel)
                 }
             }
+        }
+    }
+
+    private fun applyCustomTaskDescription() {
+        try {
+            val label = getString(R.string.app_name)
+            val color = 0xFF0C182E.toInt()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val td = ActivityManager.TaskDescription.Builder()
+                    .setLabel(label)
+                    .setIcon(R.mipmap.ic_launcher)
+                    .setPrimaryColor(color)
+                    .build()
+                setTaskDescription(td)
+            } else {
+                val iconBitmap = BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher)
+                @Suppress("DEPRECATION")
+                setTaskDescription(ActivityManager.TaskDescription(label, iconBitmap, color))
+            }
+        } catch (_: Exception) {
         }
     }
 

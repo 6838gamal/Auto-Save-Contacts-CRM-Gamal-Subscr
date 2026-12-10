@@ -45,7 +45,16 @@ class MainActivity : ComponentActivity() {
                     .build()
                 setTaskDescription(td)
             } else {
-                val iconBitmap = BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher)
+                val drawable = androidx.core.content.ContextCompat.getDrawable(this, R.mipmap.ic_launcher)
+                val iconBitmap = if (drawable != null) {
+                    android.graphics.Bitmap.createBitmap(192, 192, android.graphics.Bitmap.Config.ARGB_8888).also { bmp ->
+                        val canvas = android.graphics.Canvas(bmp)
+                        drawable.setBounds(0, 0, canvas.width, canvas.height)
+                        drawable.draw(canvas)
+                    }
+                } else {
+                    BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher)
+                }
                 @Suppress("DEPRECATION")
                 setTaskDescription(ActivityManager.TaskDescription(label, iconBitmap, color))
             }

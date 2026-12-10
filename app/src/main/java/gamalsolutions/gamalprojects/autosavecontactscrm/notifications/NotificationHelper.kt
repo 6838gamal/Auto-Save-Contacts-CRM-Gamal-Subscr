@@ -23,11 +23,24 @@ object NotificationHelper {
     private const val BRAND_NOTIFICATION_COLOR = 0xFF0284C7.toInt()
 
     private fun loadAppLargeIcon(context: Context): Bitmap? {
+        return renderDrawableToBitmap(context, R.drawable.ic_notif_large, 192)
+            ?: renderDrawableToBitmap(context, R.mipmap.ic_launcher, 192)
+    }
+
+    private fun renderDrawableToBitmap(context: Context, resId: Int, sizePx: Int): Bitmap? {
         return try {
-            BitmapFactory.decodeResource(context.resources, R.drawable.ic_notif_large)
-                ?: BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
+            val drawable = androidx.core.content.ContextCompat.getDrawable(context, resId) ?: return null
+            val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(bitmap)
+            drawable.setBounds(0, 0, canvas.width, canvas.height)
+            drawable.draw(canvas)
+            bitmap
         } catch (_: Exception) {
-            null
+            try {
+                BitmapFactory.decodeResource(context.resources, resId)
+            } catch (_: Exception) {
+                null
+            }
         }
     }
 

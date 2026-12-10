@@ -7,10 +7,9 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.Canvas
+import android.graphics.BitmapFactory
 import android.os.Build
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import gamalsolutions.gamalprojects.autosavecontactscrm.MainActivity
 import gamalsolutions.gamalprojects.autosavecontactscrm.R
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.AppPreferences
@@ -25,14 +24,7 @@ object NotificationHelper {
 
     private fun loadAppLargeIcon(context: Context): Bitmap? {
         return try {
-            val drawable = ContextCompat.getDrawable(context, R.mipmap.ic_launcher) ?: return null
-            val width = drawable.intrinsicWidth.takeIf { it > 0 } ?: 192
-            val height = drawable.intrinsicHeight.takeIf { it > 0 } ?: 192
-            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
-            drawable.setBounds(0, 0, canvas.width, canvas.height)
-            drawable.draw(canvas)
-            bitmap
+            BitmapFactory.decodeResource(context.resources, R.drawable.ic_notif_large)
         } catch (_: Exception) {
             null
         }

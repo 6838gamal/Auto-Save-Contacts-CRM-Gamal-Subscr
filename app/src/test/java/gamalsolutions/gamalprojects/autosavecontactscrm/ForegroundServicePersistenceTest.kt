@@ -35,7 +35,7 @@ class ForegroundServicePersistenceTest {
     }
 
     @Test
-    fun `foreground notification is ongoing and non-clearable`() {
+    fun `foreground notification is ongoing and uses custom app icons`() {
         NotificationHelper.createNotificationChannels(context)
         val notification = NotificationHelper.getForegroundServiceNotification(
             context,
@@ -44,6 +44,10 @@ class ForegroundServicePersistenceTest {
         )
         assertTrue((notification.flags and Notification.FLAG_ONGOING_EVENT) != 0)
         assertTrue((notification.flags and Notification.FLAG_NO_CLEAR) != 0)
+        assertEquals(R.drawable.ic_stat_autosave, notification.smallIcon.resId)
+        assertNotNull(notification.getLargeIcon())
+        assertNotNull(androidx.core.content.ContextCompat.getDrawable(context, R.mipmap.ic_launcher))
+        assertNotNull(androidx.core.content.ContextCompat.getDrawable(context, R.mipmap.ic_launcher_round))
     }
 
     @Test

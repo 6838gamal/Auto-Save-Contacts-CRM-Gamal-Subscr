@@ -2028,6 +2028,7 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val appLanguage = LocalAppLanguage.current
+    val isFollowingDeviceLanguage by viewModel.isFollowingDeviceLanguage.collectAsStateWithLifecycle()
     val darkTheme by viewModel.isDarkMode.collectAsStateWithLifecycle()
     val contactPrefix by viewModel.contactNamePrefix.collectAsStateWithLifecycle()
     val nextCustomerId by viewModel.nextCustomerId.collectAsStateWithLifecycle()
@@ -2195,7 +2196,7 @@ fun SettingsScreen(
                     Divider(color = Color.Gray.copy(alpha = 0.2f))
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    // Language Switcher (Arabic / English)
+                    // Language Switcher (Device Default / Arabic / English)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             imageVector = Icons.Default.Language,
@@ -2204,21 +2205,60 @@ fun SettingsScreen(
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = tr("لغة التطبيق (العربية / English)", "App Language (Arabic / English)"),
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 13.sp
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("لغة التطبيق (العربية / English)", "App Language (Arabic / English)"),
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = if (isFollowingDeviceLanguage) {
+                                    tr(
+                                        "يتبع لغة الجهاز تلقائياً (${if (appLanguage == AppLanguage.ARABIC) "العربية" else "English"})",
+                                        "Following device language (${if (appLanguage == AppLanguage.ARABIC) "Arabic" else "English"})"
+                                    )
+                                } else {
+                                    tr("تم تحديد اللغة يدوياً", "Manual language override active")
+                                },
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.height(10.dp))
+                    FilterChip(
+                        selected = isFollowingDeviceLanguage,
+                        onClick = { viewModel.useDeviceLanguage() },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (isFollowingDeviceLanguage) Icons.Default.Check else Icons.Default.PhoneAndroid,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = tr("لغة الجهاز (تلقائي)", "Device Default (Auto)"),
+                                fontSize = 12.sp,
+                                fontWeight = if (isFollowingDeviceLanguage) FontWeight.Bold else FontWeight.Normal
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("language_device_option")
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        val arabicSelected = !isFollowingDeviceLanguage && appLanguage == AppLanguage.ARABIC
+                        val englishSelected = !isFollowingDeviceLanguage && appLanguage == AppLanguage.ENGLISH
                         FilterChip(
-                            selected = appLanguage == AppLanguage.ARABIC,
+                            selected = arabicSelected,
                             onClick = { viewModel.setLanguage(AppLanguage.ARABIC) },
-                            leadingIcon = if (appLanguage == AppLanguage.ARABIC) {
+                            leadingIcon = if (arabicSelected) {
                                 {
                                     Icon(
                                         imageVector = Icons.Default.Check,
@@ -2231,7 +2271,7 @@ fun SettingsScreen(
                                 Text(
                                     text = "العربية (AR)",
                                     fontSize = 12.sp,
-                                    fontWeight = if (appLanguage == AppLanguage.ARABIC) FontWeight.Bold else FontWeight.Normal
+                                    fontWeight = if (arabicSelected) FontWeight.Bold else FontWeight.Normal
                                 )
                             },
                             modifier = Modifier
@@ -2240,9 +2280,9 @@ fun SettingsScreen(
                                 .testTag("language_arabic_option")
                         )
                         FilterChip(
-                            selected = appLanguage == AppLanguage.ENGLISH,
+                            selected = englishSelected,
                             onClick = { viewModel.setLanguage(AppLanguage.ENGLISH) },
-                            leadingIcon = if (appLanguage == AppLanguage.ENGLISH) {
+                            leadingIcon = if (englishSelected) {
                                 {
                                     Icon(
                                         imageVector = Icons.Default.Check,
@@ -2255,7 +2295,7 @@ fun SettingsScreen(
                                 Text(
                                     text = "English (EN)",
                                     fontSize = 12.sp,
-                                    fontWeight = if (appLanguage == AppLanguage.ENGLISH) FontWeight.Bold else FontWeight.Normal
+                                    fontWeight = if (englishSelected) FontWeight.Bold else FontWeight.Normal
                                 )
                             },
                             modifier = Modifier

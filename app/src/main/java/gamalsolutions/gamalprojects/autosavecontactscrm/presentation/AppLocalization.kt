@@ -1,5 +1,6 @@
 package gamalsolutions.gamalprojects.autosavecontactscrm.presentation
 
+import android.content.Context
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -27,10 +28,13 @@ enum class AppLanguage(
     companion object {
         fun fromCode(code: String?): AppLanguage =
             if (code == AppPreferences.LANG_EN) ENGLISH else ARABIC
+
+        fun systemDefault(context: Context? = null): AppLanguage =
+            fromCode(AppPreferences.getDeviceDefaultLanguageCode(context))
     }
 }
 
-val LocalAppLanguage = staticCompositionLocalOf { AppLanguage.ARABIC }
+val LocalAppLanguage = staticCompositionLocalOf { AppLanguage.systemDefault() }
 
 @Composable
 @ReadOnlyComposable

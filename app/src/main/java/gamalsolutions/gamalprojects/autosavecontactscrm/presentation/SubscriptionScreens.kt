@@ -2051,7 +2051,7 @@ private fun resolveUrgencyColor(expiresAt: Long?, now: Long): Color {
 private fun resolveUrgencyMessage(
     expiresAt: Long?,
     now: Long,
-    language: AppLanguage = AppLanguage.ARABIC
+    language: AppLanguage = AppLanguage.systemDefault()
 ): String? {
     if (expiresAt == null) return trText(language, "انتهت مدة الاشتراك الحالية.", "Current subscription has expired.")
     val diff = expiresAt - now
@@ -2112,7 +2112,7 @@ fun copyToClipboard(
     context: Context,
     label: String,
     text: String,
-    language: AppLanguage = AppLanguage.ARABIC
+    language: AppLanguage = AppLanguage.systemDefault()
 ) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     cm?.setPrimaryClip(ClipData.newPlainText(label, text))

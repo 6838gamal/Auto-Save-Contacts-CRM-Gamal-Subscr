@@ -112,4 +112,24 @@ class AppPreferencesTest {
         assertEquals("باقة 5 أشهر", localizedPlanTitle(standard5M, AppLanguage.ARABIC))
         assertEquals("5-Month Plan", localizedPlanTitle(standard5M, AppLanguage.ENGLISH))
     }
+
+    @Test
+    fun deviceDefaultLanguage_matchesSystemLocale() {
+        val original = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("ar-YE"))
+            assertEquals(AppPreferences.LANG_AR, AppPreferences.getDeviceDefaultLanguageCode())
+            assertEquals(AppLanguage.ARABIC, AppLanguage.systemDefault())
+
+            java.util.Locale.setDefault(java.util.Locale.ENGLISH)
+            assertEquals(AppPreferences.LANG_EN, AppPreferences.getDeviceDefaultLanguageCode())
+            assertEquals(AppLanguage.ENGLISH, AppLanguage.systemDefault())
+
+            java.util.Locale.setDefault(java.util.Locale.FRENCH)
+            assertEquals(AppPreferences.LANG_EN, AppPreferences.getDeviceDefaultLanguageCode())
+            assertEquals(AppLanguage.ENGLISH, AppLanguage.systemDefault())
+        } finally {
+            java.util.Locale.setDefault(original)
+        }
+    }
 }

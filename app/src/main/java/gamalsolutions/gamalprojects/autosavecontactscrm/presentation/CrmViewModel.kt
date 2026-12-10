@@ -107,7 +107,10 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
     private val _isDarkMode = MutableStateFlow(AppPreferences.isDarkMode(application))
     val isDarkMode: StateFlow<Boolean> = _isDarkMode.asStateFlow()
 
-    // Language state (Arabic / English)
+    // Language state (Defaults to device language until user explicitly overrides)
+    private val _isFollowingDeviceLanguage = MutableStateFlow(!AppPreferences.hasLanguagePreference(application))
+    val isFollowingDeviceLanguage: StateFlow<Boolean> = _isFollowingDeviceLanguage.asStateFlow()
+
     private val _appLanguage = MutableStateFlow(AppLanguage.fromCode(AppPreferences.getLanguageCode(application)))
     val appLanguage: StateFlow<AppLanguage> = _appLanguage.asStateFlow()
 
@@ -140,16 +143,21 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val langSetting = db.settingDao().getSetting("app_language")
-            if (langSetting != null && !AppPreferences.hasLanguagePreference(application)) {
+            if (langSetting != null && langSetting.value != "system" && !AppPreferences.hasLanguagePreference(application)) {
                 val lang = AppLanguage.fromCode(langSetting.value)
+                _isFollowingDeviceLanguage.value = false
                 _appLanguage.value = lang
                 AppPreferences.setLanguageCode(application, lang.code)
+            } else {
+                syncDeviceLanguageIfFollowing()
             }
 
             val prefixSetting = db.settingDao().getSetting("contact_name_prefix")
             if (prefixSetting != null && !AppPreferences.hasContactPrefixPreference(application)) {
                 val cleaned = AppPreferences.setContactNamePrefix(application, prefixSetting.value)
                 _contactNamePrefix.value = cleaned
+            } else if (!AppPreferences.hasContactPrefixPreference(application)) {
+                _contactNamePrefix.value = AppPreferences.getContactNamePrefix(application)
             }
 
             val nextIdSetting = db.settingDao().getSetting("next_customer_id")
@@ -192,6 +200,7 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
      * Checks all required permissions and per-app WhatsApp / WhatsApp Business monitoring toggles on demand.
      */
     fun checkAllPermissionStates() {
+        syncDeviceLanguageIfFollowing()
         val context = getApplication<Application>()
         val allPerms = PermissionManager.hasAllRuntimePermissions(context)
         val hasNotifPerm = PermissionManager.hasNotificationPermission(context)
@@ -302,10 +311,36 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setLanguage(language: AppLanguage) {
+        _isFollowingDeviceLanguage.value = false
         _appLanguage.value = language
         AppPreferences.setLanguageCode(getApplication(), language.code)
+        if (!AppPreferences.hasContactPrefixPreference(getApplication())) {
+            _contactNamePrefix.value = AppPreferences.getContactNamePrefix(getApplication())
+        }
         viewModelScope.launch {
             db.settingDao().insertSetting(SettingEntity("app_language", language.code))
+        }
+    }
+
+    fun useDeviceLanguage() {
+        val resolvedCode = AppPreferences.clearLanguagePreference(getApplication())
+        _isFollowingDeviceLanguage.value = true
+        _appLanguage.value = AppLanguage.fromCode(resolvedCode)
+        if (!AppPreferences.hasContactPrefixPreference(getApplication())) {
+            _contactNamePrefix.value = AppPreferences.getContactNamePrefix(getApplication())
+        }
+        viewModelScope.launch {
+            db.settingDao().insertSetting(SettingEntity("app_language", "system"))
+        }
+    }
+
+    fun syncDeviceLanguageIfFollowing() {
+        if (!AppPreferences.hasLanguagePreference(getApplication())) {
+            _isFollowingDeviceLanguage.value = true
+            _appLanguage.value = AppLanguage.fromCode(AppPreferences.getLanguageCode(getApplication()))
+            if (!AppPreferences.hasContactPrefixPreference(getApplication())) {
+                _contactNamePrefix.value = AppPreferences.getContactNamePrefix(getApplication())
+            }
         }
     }
 

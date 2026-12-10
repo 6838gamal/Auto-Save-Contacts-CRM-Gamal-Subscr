@@ -20,7 +20,7 @@ object NotificationHelper {
     private const val CHANNEL_FOREGROUND_SERVICE = "channel_foreground_service"
     private const val NOTIFICATION_ID_EVENT = 101
     const val NOTIFICATION_ID_FOREGROUND = 102
-    private const val BRAND_NOTIFICATION_COLOR = 0xFF0C182E.toInt()
+    private const val BRAND_NOTIFICATION_COLOR = 0xFF0284C7.toInt()
 
     private fun loadAppLargeIcon(context: Context): Bitmap? {
         return try {
@@ -81,6 +81,7 @@ object NotificationHelper {
         val builder = NotificationCompat.Builder(context, CHANNEL_CRM_EVENTS)
             .setSmallIcon(R.drawable.ic_stat_autosave)
             .setColor(BRAND_NOTIFICATION_COLOR)
+            .setBadgeIconType(NotificationCompat.BADGE_ICON_LARGE)
             .setContentTitle(title)
             .setContentText(message)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
@@ -129,6 +130,7 @@ object NotificationHelper {
         val notification = NotificationCompat.Builder(context, CHANNEL_FOREGROUND_SERVICE)
             .setSmallIcon(R.drawable.ic_stat_autosave)
             .setColor(BRAND_NOTIFICATION_COLOR)
+            .setBadgeIconType(NotificationCompat.BADGE_ICON_LARGE)
             .setContentTitle(title)
             .setContentText(contentText)
             .setOngoing(true)

@@ -20,7 +20,7 @@ jobs:
           java-version: 21
 
       - name: Setup Gradle 9.3.1
-        uses: gradle/gradle-build-action@v3
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 9.3.1
 
@@ -62,7 +62,7 @@ jobs:
         run: gradle assembleRelease
 
       # ═══════════════════════════════════════════════════════
-      # 3.5) محاذاة وتوقيع الـ APK
+      # 3.5) محاذاة وتوقيع الـ APK (لا يفشل البناء إن لم توجد مفاتيح)
       # ═══════════════════════════════════════════════════════
       - name: 🔐 Align & Sign Release APK
         env:
@@ -70,6 +70,7 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          EXPECTED_CERT_SHA256: ${{ secrets.SIGNING_CERT_SHA256 }}
         run: |
           echo "════════════════════════════════════════════"
           echo "   محاذاة وتوقيع ملف APK للإصدار"
@@ -77,6 +78,13 @@ jobs:
 
           UNSIGNED_APK=$(find app/build/outputs/apk/release -name "*-unsigned.apk" | head -1)
           if [ -z "$UNSIGNED_APK" ]; then
+            # قد يكون Gradle وقّع الـ APK مباشرة عبر signingConfigs
+            SIGNED_ALREADY=$(find app/build/outputs/apk/release -name "app-release.apk" | head -1)
+            if [ -n "$SIGNED_ALREADY" ]; then
+              echo "ℹ️ Gradle أنتج APK موقّعاً مسبقاً: $SIGNED_ALREADY"
+              echo "SIGN_MODE=gradle_signing" >> "$GITHUB_ENV"
+              exit 0
+            fi
             echo "❌ لم يتم العثور على APK غير موقّع"
             exit 1
           fi
@@ -89,33 +97,39 @@ jobs:
           fi
           echo "🛠️ Build Tools: $BUILD_TOOLS"
 
-          ALIGNED_APK="/tmp/app-release-aligned.apk"
+          ALIGNED_APK="$RUNNER_TEMP/app-release-aligned.apk"
           SIGNED_APK="app/build/outputs/apk/release/app-release.apk"
-          KEYSTORE_FILE="/tmp/signing-keystore.jks"
+          UNSIGNED_OUT="app/build/outputs/apk/release/app-release-unsigned.apk"
+          KEYSTORE_FILE="$RUNNER_TEMP/signing-keystore.jks"
+
+          # محاذاة دائماً (حتى لو لم نوقّع)
+          "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          SIGN_MODE="none"
 
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "✅ استخدام مفتاح الإصدار من GitHub Secrets"
             echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$KEYSTORE_FILE"
             SIGN_MODE="production"
           elif [ -f "debug.keystore.base64" ]; then
-            echo "⚠️ لم تُعيَّن أسرار KEYSTORE_BASE64 في GitHub؛ سيتم التوقيع بمفتاح التطوير الثابت في المستودع"
+            echo "⚠️ لم تُعيَّن أسرار KEYSTORE_BASE64؛ سيتم استخدام debug.keystore.base64 من المستودع"
             tr -d '\n\r ' < debug.keystore.base64 | base64 -d > "$KEYSTORE_FILE"
             STORE_PASSWORD="android"
             KEY_ALIAS="androiddebugkey"
             KEY_PASSWORD="android"
             SIGN_MODE="fallback_repo"
           else
-            echo "⚠️ لم يتم العثور على keystore؛ سيتم إنشاء مفتاح توقيع مؤقت"
-            keytool -genkeypair -v -keystore "$KEYSTORE_FILE" -storepass "android" -alias "release" -keypass "android" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Gamal Tech Solutions,O=Gamal Solutions,C=YE"
-            STORE_PASSWORD="android"
-            KEY_ALIAS="release"
-            KEY_PASSWORD="android"
-            SIGN_MODE="ephemeral"
+            echo "⚠️ لا توجد مفاتيح توقيع متاحة — سيُرفع APK غير موقّع"
+            mv "$ALIGNED_APK" "$UNSIGNED_OUT"
+            echo "SIGN_MODE=none" >> "$GITHUB_ENV"
+            echo "SIGNED_APK_PATH=$UNSIGNED_OUT" >> "$GITHUB_ENV"
+            echo "════════════════════════════════════════════"
+            echo "   ⚠️ APK غير موقّع: $UNSIGNED_OUT"
+            echo "   لن يُقبل التثبيت فوق نسخة سابقة بهذا الملف."
+            echo "════════════════════════════════════════════"
+            exit 0
           fi
 
-          echo "SIGN_MODE=$SIGN_MODE" >> "$GITHUB_ENV"
-
-          "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
           "$BUILD_TOOLS/apksigner" sign \
             --ks "$KEYSTORE_FILE" \
             --ks-pass "pass:$STORE_PASSWORD" \
@@ -127,12 +141,30 @@ jobs:
             --out "$SIGNED_APK" \
             "$ALIGNED_APK"
 
-          "$BUILD_TOOLS/apksigner" verify --verbose "$SIGNED_APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$SIGNED_APK" | tee "$RUNNER_TEMP/verify.txt"
+
+          # التحقق من البصمة المتوقعة إن وُجدت
+          if [ -n "$EXPECTED_CERT_SHA256" ]; then
+            ACTUAL=$(grep -i "SHA-256 digest" "$RUNNER_TEMP/verify.txt" | head -1 | awk '{print $NF}')
+            EXPECTED=$(echo "$EXPECTED_CERT_SHA256" | tr -d ':' | tr 'A-Z' 'a-z')
+            ACTUAL_NORM=$(echo "$ACTUAL" | tr -d ':' | tr 'A-Z' 'a-z')
+            if [ "$ACTUAL_NORM" = "$EXPECTED" ]; then
+              echo "✅ بصمة الشهادة تطابق SIGNING_CERT_SHA256"
+            else
+              echo "⚠️ تحذير: بصمة الشهادة لا تطابق SIGNING_CERT_SHA256"
+              echo "   متوقع: $EXPECTED"
+              echo "   فعلي : $ACTUAL_NORM"
+              echo "   قد يُرفض التثبيت فوق النسخة السابقة!"
+            fi
+          fi
+
           rm -f "$UNSIGNED_APK" "$ALIGNED_APK" "$KEYSTORE_FILE"
+          echo "SIGN_MODE=$SIGN_MODE" >> "$GITHUB_ENV"
+          echo "SIGNED_APK_PATH=$SIGNED_APK" >> "$GITHUB_ENV"
           echo "✅ تم إنشاء وتوقيع: $SIGNED_APK"
 
       # ═══════════════════════════════════════════════════════
-      # 4) فحص المصادر المولّدة (BuildConfig + secrets.xml)
+      # 4) فحص المصادر المولّدة
       # ═══════════════════════════════════════════════════════
       - name: 🔍 Verify generated sources
         run: |
@@ -149,7 +181,6 @@ jobs:
             echo "📄 المسار: $SECRETS_XML"
             if grep -q 'name="DATABASE_URL"' "$SECRETS_XML"; then
               echo "✅ DATABASE_URL موجود في secrets.xml"
-              # استخراج القيمة للتحقق من طولها فقط (بدون طباعتها)
               VALUE=$(grep -oP '(?<=name="DATABASE_URL"[^>]*>)[^<]*' "$SECRETS_XML" || true)
               echo "   الطول: ${#VALUE} حرف"
             else
@@ -181,36 +212,34 @@ jobs:
           echo "   فحص محتوى APK النهائي"
           echo "════════════════════════════════════════════"
 
-          APK=$(find app/build/outputs/apk/release -name "*.apk" | head -1)
-          if [ -z "$APK" ]; then
+          APK="${SIGNED_APK_PATH:-$(find app/build/outputs/apk/release -name "*.apk" | head -1)}"
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
             echo "❌ لم يتم العثور على APK"
             exit 1
           fi
           echo "📦 APK: $APK ($(du -h "$APK" | cut -f1))"
           echo ""
 
-          mkdir -p /tmp/apk_content
-          unzip -o "$APK" -d /tmp/apk_content > /dev/null
+          mkdir -p "$RUNNER_TEMP/apk_content"
+          unzip -o "$APK" -d "$RUNNER_TEMP/apk_content" > /dev/null
 
-          # فحص dex
           echo "── فحص classes.dex ──"
-          if strings /tmp/apk_content/classes*.dex 2>/dev/null | grep -q "DATABASE_URL"; then
+          if strings "$RUNNER_TEMP"/apk_content/classes*.dex 2>/dev/null | grep -q "DATABASE_URL"; then
             echo "✅ DATABASE_URL موجود في dex"
           else
             echo "⚠️ DATABASE_URL غير موجود في dex (قد يكون R8 حذفه أو لم يُستخدم)"
           fi
 
-          # فحص resources
           echo ""
           echo "── فحص resources.arsc ──"
           if command -v aapt2 >/dev/null 2>&1; then
-            if aapt2 dump resources /tmp/apk_content/resources.arsc 2>/dev/null | grep -q "DATABASE_URL"; then
+            if aapt2 dump resources "$RUNNER_TEMP/apk_content/resources.arsc" 2>/dev/null | grep -q "DATABASE_URL"; then
               echo "✅ DATABASE_URL موجود في resources"
             else
               echo "⚠️ DATABASE_URL غير موجود في resources"
             fi
           else
-            if strings /tmp/apk_content/resources.arsc 2>/dev/null | grep -q "DATABASE_URL"; then
+            if strings "$RUNNER_TEMP/apk_content/resources.arsc" 2>/dev/null | grep -q "DATABASE_URL"; then
               echo "✅ DATABASE_URL موجود في resources.arsc"
             else
               echo "⚠️ DATABASE_URL غير موجود في resources.arsc"
@@ -230,14 +259,12 @@ jobs:
           echo "| المرحلة              | الحالة |"
           echo "|----------------------|--------|"
 
-          # .env
           if [ -f .env ] && grep -q "^DATABASE_URL=.\+" .env; then
             echo "| .env                 | ✅     |"
           else
             echo "| .env                 | ❌     |"
           fi
 
-          # secrets.xml
           SX=$(find . -name "secrets.xml" -path "*generated*" 2>/dev/null | head -1)
           if [ -n "$SX" ] && grep -q 'name="DATABASE_URL"' "$SX"; then
             echo "| secrets.xml          | ✅     |"
@@ -245,7 +272,6 @@ jobs:
             echo "| secrets.xml          | ❌     |"
           fi
 
-          # BuildConfig
           BC=$(find . -name "BuildConfig.java" -path "*generated*" 2>/dev/null | head -1)
           if [ -n "$BC" ] && grep -q 'DATABASE_URL' "$BC"; then
             echo "| BuildConfig          | ✅     |"
@@ -253,38 +279,38 @@ jobs:
             echo "| BuildConfig          | ❌     |"
           fi
 
-          # APK
-          APK=$(find app/build/outputs/apk/release -name "*.apk" | head -1)
-          if [ -n "$APK" ]; then
-            mkdir -p /tmp/apk_final
-            unzip -o "$APK" -d /tmp/apk_final > /dev/null 2>&1
-            if strings /tmp/apk_final/classes*.dex 2>/dev/null | grep -q "DATABASE_URL"; then
+          APK="${SIGNED_APK_PATH:-$(find app/build/outputs/apk/release -name "*.apk" | head -1)}"
+          if [ -n "$APK" ] && [ -f "$APK" ]; then
+            mkdir -p "$RUNNER_TEMP/apk_final"
+            unzip -o "$APK" -d "$RUNNER_TEMP/apk_final" > /dev/null 2>&1
+            if strings "$RUNNER_TEMP"/apk_final/classes*.dex 2>/dev/null | grep -q "DATABASE_URL"; then
               echo "| APK (dex)            | ✅     |"
             else
               echo "| APK (dex)            | ⚠️     |"
             fi
-            if strings /tmp/apk_final/resources.arsc 2>/dev/null | grep -q "DATABASE_URL"; then
+            if strings "$RUNNER_TEMP/apk_final/resources.arsc" 2>/dev/null | grep -q "DATABASE_URL"; then
               echo "| APK (resources)      | ✅     |"
             else
               echo "| APK (resources)      | ⚠️     |"
             fi
           fi
 
-          if [ "${SIGN_MODE:-}" = "production" ]; then
-            echo "| APK Signing          | ✅ (Release Keystore) |"
-          elif [ "${SIGN_MODE:-}" = "fallback_repo" ]; then
-            echo "| APK Signing          | ✅ (Fallback Keystore) |"
-          elif [ "${SIGN_MODE:-}" = "ephemeral" ]; then
-            echo "| APK Signing          | ⚠️ (Temporary Key) |"
-          else
-            echo "| APK Signing          | ❌ |"
-          fi
+          case "${SIGN_MODE:-}" in
+            production)       echo "| APK Signing          | ✅ (Release Keystore) |" ;;
+            fallback_repo)    echo "| APK Signing          | ✅ (Fallback Keystore) |" ;;
+            gradle_signing)   echo "| APK Signing          | ✅ (Gradle signingConfig) |" ;;
+            none)             echo "| APK Signing          | ⚠️ غير موقّع (لن يُقبل التثبيت فوق السابق) |" ;;
+            *)                echo "| APK Signing          | ❌ غير محدد |" ;;
+          esac
 
       # ═══════════════════════════════════════════════════════
-      # 7) رفع الـ APK
+      # 7) رفع الـ APK (موقّعاً أو غير موقّع)
       # ═══════════════════════════════════════════════════════
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: app-release
-          path: app/build/outputs/apk/release/app-release.apk
+          path: |
+            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: warn

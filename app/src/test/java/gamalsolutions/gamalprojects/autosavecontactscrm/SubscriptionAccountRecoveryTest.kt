@@ -7,6 +7,8 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.AppDatabase
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.DatabaseBackupHelper
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.SettingEntity
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.SubscriptionCodeEntity
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.TimeProvider
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserIdentityManager
@@ -365,6 +367,7 @@ class SubscriptionAccountRecoveryTest {
             assertEquals("active", profile.accountStatus)
             assertEquals(1700000000000L, profile.subscriptionStartedAt)
             assertEquals(1900000000000L, profile.subscriptionExpiresAt)
+            assertTrue("Expected positive remainingMinutes after MIGRATION_4_5 backfill", profile.remainingMinutes > 0L)
             assertEquals("USR-OLD1", migratedDb.subscriptionCodeDao().getCode("LEGACY-5M")!!.boundAccountId)
 
             // Phase 9: Upgraded pending user binds email and receives recovery secret + ACCOUNT_CREATED event
@@ -715,6 +718,239 @@ class SubscriptionAccountRecoveryTest {
         assertNotNull(parsedPg.resolvedExpiresAt())
         val pgDays = (parsedPg.resolvedExpiresAt()!! - parsedPg.activatedAt!!) / 86_400_000L
         assertEquals(31L, pgDays)
+    }
+
+    @Test
+    fun `stale 12-month local cache self-heals to 1-month and alternative backend keys parse cleanly`() = runTest {
+        val baseNow = 1_780_000_000_000L
+        val clock = FakeTimeProvider(initialWallClock = baseNow)
+        val stableUid = UserIdentityManager.getStableUserId(context)
+        val oneMonthExpiry = baseNow + 30L * 86_400_000L
+        val staleOneYearExpiry = baseNow + 365L * 86_400_000L
+
+        // Simulate stale pre-fix DB state (12 months cached locally)
+        db.subscriptionCodeDao().upsertCode(
+            SubscriptionCodeEntity(
+                code = "STALE-1M",
+                label = "باقة 12 شهراً",
+                durationMinutes = 525_600L,
+                isSubscribed = true,
+                isActive = true,
+                boundUserId = stableUid,
+                activatedAt = baseNow,
+                expiresAt = staleOneYearExpiry
+            )
+        )
+        db.settingDao().insertSetting(SettingEntity("active_subscription_code", "STALE-1M"))
+        UserIdentityManager.upsertIdentityProfileOnly(
+            db = db,
+            snapshot = UserIdentityManager.getCachedSnapshot(context, baseNow),
+            activeCode = "STALE-1M"
+        )
+
+        // Server /connect returns duration="1_month" while /verify returns ONLY expires_at (no duration_months/plan_label)
+        val healingApi = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(
+                    valid = true,
+                    isSubscribed = true,
+                    isActive = true,
+                    activeCode = "STALE-1M",
+                    duration = "1_month"
+                )
+            )
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse())
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(
+                    valid = true,
+                    isSubscribed = true,
+                    isActive = true,
+                    code = "STALE-1M",
+                    expiresAt = oneMonthExpiry,
+                    boundUserId = stableUid
+                )
+            )
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+        }
+
+        val repo = SubscriptionRepository(db, apiServiceOverride = healingApi, timeProvider = clock)
+        val outcome = repo.verifyCurrentSession(context)
+        assertTrue(outcome.isAllowed)
+        assertNotNull(outcome.activeInfo)
+        assertEquals(SubscriptionPlanTier.ONE_MONTH, outcome.activeInfo!!.planTier)
+        assertEquals("باقة شهر واحد", outcome.activeInfo!!.label)
+        assertEquals(oneMonthExpiry, outcome.activeInfo!!.expiresAt)
+
+        // Verify persisted DB row was self-healed away from 12 months
+        val healedEntity = db.subscriptionCodeDao().getCode("STALE-1M")
+        assertNotNull(healedEntity)
+        assertEquals("باقة شهر واحد", healedEntity!!.label)
+        assertEquals(oneMonthExpiry, healedEntity.expiresAt)
+        assertTrue(healedEntity.durationMinutes in 40_000L..45_000L)
+
+        // Verify alternative JSON keys ("duration": 1 with "period": "monthly", "valid_until") parse properly
+        val moshi = com.squareup.moshi.Moshi.Builder().add(FlexibleLongAdapterFactory()).build()
+        val adapter = moshi.adapter(SubscriptionApiResponse::class.java)
+        val altParsed = adapter.fromJson(
+            """{"valid":true,"is_subscribed":true,"is_active":true,"subscriptionCode":"ALT-1M","duration":1,"period":"monthly","valid_until":"2026-06-01T10:00:00.123456Z"}"""
+        )
+        assertNotNull(altParsed)
+        assertEquals("ALT-1M", altParsed!!.resolvedCode())
+        assertEquals(1, altParsed.resolvedDurationMonths())
+        assertNotNull(altParsed.resolvedExpiresAt())
+
+        // Verify nested object duration {"value":1,"unit":"month"} parses as 1 month
+        val nestedParsed = adapter.fromJson(
+            """{"valid":true,"is_subscribed":true,"is_active":true,"code":"OBJ-1M","duration":{"value":1,"unit":"month"}}"""
+        )
+        assertNotNull(nestedParsed)
+        assertEquals(1, nestedParsed!!.resolvedDurationMonths())
+    }
+
+    @Test
+    fun `remainingMinutes stays synced in DB across time progression and stale activatedAt never inflates 1-month to 12-month`() = runTest {
+        val baseNow = 1_780_000_000_000L
+        val clock = FakeTimeProvider(initialWallClock = baseNow)
+        val stableUid = UserIdentityManager.getStableUserId(context)
+        val oneMonthExpiry = baseNow + 30L * 86_400_000L
+        val staleActivatedAt = baseNow - 335L * 86_400_000L
+        val staleOneYearExpiry = baseNow + 365L * 86_400_000L
+
+        // Pre-seed stale 12-month cache where old activatedAt + new 30d expiry would have summed to 365 days!
+        db.subscriptionCodeDao().upsertCode(
+            SubscriptionCodeEntity(
+                code = "HEAL-SPAN-1M",
+                label = "باقة 12 شهراً",
+                durationMinutes = 525_600L,
+                isSubscribed = true,
+                isActive = true,
+                boundUserId = stableUid,
+                activatedAt = staleActivatedAt,
+                expiresAt = staleOneYearExpiry
+            )
+        )
+        db.settingDao().insertSetting(SettingEntity("active_subscription_code", "HEAL-SPAN-1M"))
+        UserIdentityManager.upsertIdentityProfileOnly(
+            db = db,
+            snapshot = UserIdentityManager.getCachedSnapshot(context, baseNow),
+            activeCode = "HEAL-SPAN-1M"
+        )
+
+        // /connect only sends generic plan_type="SUBSCRIBED" + durationUnit/Value, while /verify only sends expiresAt + planType="SUBSCRIBED"
+        val api = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(
+                    valid = true,
+                    isSubscribed = true,
+                    isActive = true,
+                    activeCode = "HEAL-SPAN-1M",
+                    planType = "SUBSCRIBED",
+                    durationUnit = "month",
+                    durationValue = 1
+                )
+            )
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse())
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(
+                    valid = true,
+                    isSubscribed = true,
+                    isActive = true,
+                    code = "HEAL-SPAN-1M",
+                    planType = "SUBSCRIBED",
+                    expiresAt = oneMonthExpiry,
+                    boundUserId = stableUid
+                )
+            )
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+        }
+
+        val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
+        val outcome = repo.verifyCurrentSession(context)
+        assertTrue(outcome.isAllowed)
+        assertEquals(SubscriptionPlanTier.ONE_MONTH, outcome.activeInfo!!.planTier)
+        assertEquals("باقة شهر واحد", outcome.activeInfo!!.label)
+        assertEquals(oneMonthExpiry, outcome.activeInfo!!.expiresAt)
+
+        // Initial remainingMinutes persisted in user_device_profiles_table (~43,200 mins = 30 days)
+        val initialProfile = db.userDeviceProfileDao().findByCurrentOrOriginalUserId(stableUid)!!
+        assertEquals(oneMonthExpiry, initialProfile.subscriptionExpiresAt)
+        assertEquals(43_200L, initialProfile.remainingMinutes)
+
+        // Advance clock by 5 days -> offline/local checks and minute refresh must update remainingMinutes in DB!
+        clock.setWallClock(baseNow + 5L * 86_400_000L)
+        val quickAfter5Days = repo.checkLocalAccessQuick(context)
+        assertTrue(quickAfter5Days.isAllowed)
+        assertEquals(SubscriptionPlanTier.ONE_MONTH, quickAfter5Days.activeInfo!!.planTier)
+        val profileAfter5Days = db.userDeviceProfileDao().findByCurrentOrOriginalUserId(stableUid)!!
+        assertEquals(25L * 1440L, profileAfter5Days.remainingMinutes)
+
+        // Advance clock by 2 more hours via refreshStoredRemainingMinutes
+        clock.setWallClock(baseNow + 5L * 86_400_000L + 120L * 60_000L)
+        repo.refreshStoredRemainingMinutes(stableUid, clock.wallClock())
+        val profileAfter2Hours = db.userDeviceProfileDao().findByCurrentOrOriginalUserId(stableUid)!!
+        assertEquals(25L * 1440L - 120L, profileAfter2Hours.remainingMinutes)
     }
 
     private fun stubApi(code: String, expiresAt: Long): SubscriptionApiService = object : SubscriptionApiService {

@@ -217,17 +217,18 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
             }
         }
 
-        // Live 1-second countdown & strict expiration guard
+        // Live 1-second countdown, per-minute DB remainingMinutes persistence, and strict expiration guard
         viewModelScope.launch {
+            var lastPersistedMinuteBucket = -1L
             while (isActive) {
                 delay(1_000L)
                 val now = System.currentTimeMillis()
                 _nowMillis.value = now
                 val current = _activeSubscription.value
+                val uid = _identitySnapshot.value.userId
                 if (current != null && current.isExpired(now)) {
                     _activeSubscription.value = null
                     val freeExhausted = _freeAccessState.value.isExhausted
-                    val uid = _identitySnapshot.value.userId
                     repo.isSubscriptionActive(uid, getApplication(), now)
                     if (freeExhausted) {
                         _isExplicitlyLocked.value = true
@@ -241,6 +242,12 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
                         _gateError.value = null
                         repo.lockSession(explicitLock = false)
                         repo.clearLockReason()
+                    }
+                } else if (current != null) {
+                    val minuteBucket = now / 60_000L
+                    if (minuteBucket != lastPersistedMinuteBucket) {
+                        lastPersistedMinuteBucket = minuteBucket
+                        repo.refreshStoredRemainingMinutes(uid, now)
                     }
                 }
             }

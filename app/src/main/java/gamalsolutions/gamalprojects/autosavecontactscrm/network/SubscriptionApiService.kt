@@ -1,5 +1,6 @@
 package gamalsolutions.gamalprojects.autosavecontactscrm.network
 
+import android.os.Build
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonAdapter
 import com.squareup.moshi.JsonClass
@@ -19,6 +20,11 @@ import java.lang.reflect.Type
 import java.net.URI
 import java.net.URLDecoder
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
@@ -76,14 +82,39 @@ class FlexibleLongAdapterFactory : JsonAdapter.Factory {
             val withColonOffset = candidate
                 .replace(Regex("([+-]\\d{2})(\\d{2})$"), "$1:$2")
                 .replace(Regex("([+-]\\d{2})$"), "$1:00")
-            listOf(candidate, withColonOffset).distinct()
+            val isoWithT = withColonOffset.replace(Regex("^(\\d{4}-\\d{2}-\\d{2}) (\\d{2}:\\d{2})"), "$1T$2")
+            listOf(candidate, withColonOffset, isoWithT).distinct()
         }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            for (candidate in normalizedOffsets) {
+                try {
+                    return Instant.parse(candidate).toEpochMilli()
+                } catch (_: Exception) {
+                }
+                try {
+                    return OffsetDateTime.parse(candidate).toInstant().toEpochMilli()
+                } catch (_: Exception) {
+                }
+                try {
+                    return LocalDateTime.parse(candidate).toInstant(ZoneOffset.UTC).toEpochMilli()
+                } catch (_: Exception) {
+                }
+                try {
+                    return LocalDate.parse(candidate).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
         val utcTz = TimeZone.getTimeZone("UTC")
         val utcPatterns = listOf(
             "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
             "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm'Z'",
             "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
             "yyyy-MM-dd'T'HH:mm:ssXXX",
+            "yyyy-MM-dd'T'HH:mmXXX",
             "yyyy-MM-dd'T'HH:mm:ss.SSS",
             "yyyy-MM-dd'T'HH:mm:ss",
             "yyyy-MM-dd HH:mm:ss.SSS'Z'",
@@ -92,7 +123,11 @@ class FlexibleLongAdapterFactory : JsonAdapter.Factory {
             "yyyy-MM-dd HH:mm:ssXXX",
             "yyyy-MM-dd HH:mm:ss.SSS",
             "yyyy-MM-dd HH:mm:ss",
-            "yyyy-MM-dd"
+            "yyyy-MM-dd HH:mm",
+            "yyyy-MM-dd",
+            "yyyy/MM/dd HH:mm:ss",
+            "yyyy/MM/dd",
+            "EEE, dd MMM yyyy HH:mm:ss z"
         )
         for (pattern in utcPatterns) {
             for (candidate in normalizedOffsets) {
@@ -358,17 +393,64 @@ data class SubscriptionApiResponse(
     @Json(name = "code") val code: String = "",
     @Json(name = "active_code") val activeCode: String? = null,
     @Json(name = "subscription_code") val subscriptionCode: String? = null,
+    @Json(name = "activeCode") val activeCodeCamel: String? = null,
+    @Json(name = "subscriptionCode") val subscriptionCodeCamel: String? = null,
     @Json(name = "plan_label") val planLabel: String = "",
+    @Json(name = "planLabel") val planLabelCamel: String? = null,
+    @Json(name = "plan_name") val planName: String? = null,
+    @Json(name = "package_name") val packageName: String? = null,
+    @Json(name = "package_label") val packageLabel: String? = null,
+    @Json(name = "packageLabel") val packageLabelCamel: String? = null,
     @Json(name = "plan_type") val planType: String? = null,
+    @Json(name = "planType") val planTypeCamel: String? = null,
+    @Json(name = "package_type") val packageType: String? = null,
+    @Json(name = "packageType") val packageTypeCamel: String? = null,
     @Json(name = "code_type") val codeType: String? = null,
     @Json(name = "subscription_type") val subscriptionType: String? = null,
     @Json(name = "plan") val plan: String? = null,
+    @Json(name = "tier") val tier: String? = null,
+    @Json(name = "period") val period: String? = null,
+    @Json(name = "subscription_period") val subscriptionPeriod: String? = null,
+    @Json(name = "subscriptionPeriod") val subscriptionPeriodCamel: String? = null,
+    @Json(name = "billing_cycle") val billingCycle: String? = null,
+    @Json(name = "subscription_plan") val subscriptionPlan: String? = null,
+    @Json(name = "subscription_duration") val subscriptionDuration: String? = null,
+    @Json(name = "subscriptionDuration") val subscriptionDurationCamel: String? = null,
+    @Json(name = "plan_duration") val planDuration: String? = null,
+    @Json(name = "planDuration") val planDurationCamel: String? = null,
+    @Json(name = "duration_type") val durationType: String? = null,
+    @Json(name = "duration_unit") val durationUnit: String? = null,
+    @Json(name = "durationUnit") val durationUnitCamel: String? = null,
+    @Json(name = "duration_value") val durationValue: Int = 0,
+    @Json(name = "durationValue") val durationValueCamel: Int = 0,
+    @Json(name = "interval") val interval: String? = null,
+    @Json(name = "interval_count") val intervalCount: Int = 0,
+    @Json(name = "intervalCount") val intervalCountCamel: Int = 0,
+    @Json(name = "duration") val duration: Any? = null,
     @Json(name = "duration_months") val durationMonths: Int = 0,
     @Json(name = "months") val months: Int = 0,
+    @Json(name = "durationMonths") val durationMonthsCamel: Int = 0,
+    @Json(name = "plan_months") val planMonths: Int = 0,
+    @Json(name = "subscription_months") val subscriptionMonths: Int = 0,
     @Json(name = "duration_days") val durationDays: Int = 0,
+    @Json(name = "durationDays") val durationDaysCamel: Int = 0,
+    @Json(name = "days") val days: Int = 0,
+    @Json(name = "plan_days") val planDays: Int = 0,
     @Json(name = "duration_minutes") val durationMinutes: Long = 0L,
+    @Json(name = "durationMinutes") val durationMinutesCamel: Long = 0L,
+    @Json(name = "minutes") val minutes: Long = 0L,
     @Json(name = "remaining_seconds") val remainingSeconds: Long? = null,
+    @Json(name = "remainingSeconds") val remainingSecondsCamel: Long? = null,
     @Json(name = "expires_in_seconds") val expiresInSeconds: Long? = null,
+    @Json(name = "expiresInSeconds") val expiresInSecondsCamel: Long? = null,
+    @Json(name = "remaining_minutes") val remainingMinutes: Long? = null,
+    @Json(name = "remainingMinutes") val remainingMinutesCamel: Long? = null,
+    @Json(name = "expires_in_minutes") val expiresInMinutes: Long? = null,
+    @Json(name = "expiresInMinutes") val expiresInMinutesCamel: Long? = null,
+    @Json(name = "remaining_days") val remainingDays: Int? = null,
+    @Json(name = "remainingDays") val remainingDaysCamel: Int? = null,
+    @Json(name = "expires_in_days") val expiresInDays: Int? = null,
+    @Json(name = "expiresInDays") val expiresInDaysCamel: Int? = null,
     @Json(name = "is_lifetime") val isLifetime: Boolean = false,
     @Json(name = "max_contacts") val maxContacts: Int? = null,
     @Json(name = "used_contacts") val usedContacts: Int = 0,
@@ -377,8 +459,20 @@ data class SubscriptionApiResponse(
     @Json(name = "free_contacts_limit") val freeContactsLimit: Int? = null,
     @Json(name = "free_tier_exhausted") val freeTierExhausted: Boolean = false,
     @Json(name = "activated_at") val activatedAt: Long? = null,
+    @Json(name = "activatedAt") val activatedAtCamel: Long? = null,
+    @Json(name = "started_at") val startedAt: Long? = null,
+    @Json(name = "start_date") val startDate: Long? = null,
+    @Json(name = "subscription_started_at") val subscriptionStartedAt: Long? = null,
     @Json(name = "expires_at") val expiresAt: Long? = null,
     @Json(name = "end_date") val endDate: Long? = null,
+    @Json(name = "expiresAt") val expiresAtCamel: Long? = null,
+    @Json(name = "endDate") val endDateCamel: Long? = null,
+    @Json(name = "expiry_date") val expiryDate: Long? = null,
+    @Json(name = "expiration_date") val expirationDate: Long? = null,
+    @Json(name = "expired_at") val expiredAt: Long? = null,
+    @Json(name = "valid_until") val validUntil: Long? = null,
+    @Json(name = "subscription_expires_at") val subscriptionExpiresAt: Long? = null,
+    @Json(name = "subscription_end_date") val subscriptionEndDate: Long? = null,
     @Json(name = "bound_user_id") val boundUserId: String? = null,
     @Json(name = "bound_ip") val boundIp: String? = null,
     @Json(name = "device_id") val deviceId: String? = null,
@@ -388,8 +482,168 @@ data class SubscriptionApiResponse(
     @Json(name = "account_type") val accountType: String? = null,
     @Json(name = "account_status") val accountStatus: String? = null
 ) {
-    fun resolvedCode(): String = code.ifBlank { activeCode.orEmpty() }.ifBlank { subscriptionCode.orEmpty() }.trim()
-    fun resolvedExpiresAt(): Long? = expiresAt ?: endDate
+    fun resolvedCode(): String = listOfNotNull(
+        code,
+        activeCode,
+        subscriptionCode,
+        activeCodeCamel,
+        subscriptionCodeCamel
+    ).firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+
+    fun resolvedActivatedAt(): Long? = activatedAt
+        ?: activatedAtCamel
+        ?: startedAt
+        ?: startDate
+        ?: subscriptionStartedAt
+
+    fun resolvedExpiresAt(): Long? = expiresAt
+        ?: endDate
+        ?: expiresAtCamel
+        ?: endDateCamel
+        ?: expiryDate
+        ?: expirationDate
+        ?: expiredAt
+        ?: validUntil
+        ?: subscriptionExpiresAt
+        ?: subscriptionEndDate
+
+    fun resolvedPlanLabel(): String = listOfNotNull(
+        planLabel,
+        planLabelCamel,
+        planName,
+        packageName,
+        packageLabel,
+        packageLabelCamel
+    ).firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+
+    private fun durationText(): String? = when (val raw = duration) {
+        null -> null
+        is Number -> {
+            val d = raw.toDouble()
+            if (d.isFinite() && d % 1.0 == 0.0) d.toLong().toString() else raw.toString()
+        }
+        is Map<*, *> -> raw.entries.joinToString(" ") { (k, v) ->
+            val vText = if (v is Number && v.toDouble() % 1.0 == 0.0) v.toLong().toString() else v?.toString().orEmpty()
+            "${k?.toString().orEmpty()} $vText".trim()
+        }.trim().takeIf { it.isNotEmpty() }
+        else -> raw.toString().trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun mapIntField(vararg keys: String): Int {
+        val m = duration as? Map<*, *> ?: return 0
+        for (key in keys) {
+            val v = m[key]
+            when (v) {
+                is Number -> if (v.toInt() > 0) return v.toInt()
+                is String -> v.trim().toIntOrNull()?.takeIf { it > 0 }?.let { return it }
+            }
+        }
+        return 0
+    }
+
+    private fun mapStringField(vararg keys: String): String? {
+        val m = duration as? Map<*, *> ?: return null
+        for (key in keys) {
+            val v = m[key]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            if (v != null) return v
+        }
+        return null
+    }
+
+    fun resolvedPlanDescriptor(): String = listOfNotNull(
+        planType,
+        planTypeCamel,
+        packageType,
+        packageTypeCamel,
+        codeType,
+        subscriptionType,
+        plan,
+        tier,
+        period,
+        subscriptionPeriod,
+        subscriptionPeriodCamel,
+        billingCycle,
+        subscriptionPlan,
+        subscriptionDuration,
+        subscriptionDurationCamel,
+        planDuration,
+        planDurationCamel,
+        durationType,
+        durationUnit,
+        durationUnitCamel,
+        interval,
+        durationText()
+    ).filter { it.isNotBlank() }.joinToString(" ")
+
+    fun resolvedDurationMonths(): Int {
+        val explicit = maxOf(durationMonths, months, durationMonthsCamel, planMonths, subscriptionMonths, mapIntField("months", "duration_months", "durationMonths"))
+        if (explicit > 0) return explicit
+        val unitHint = "${durationType.orEmpty()} ${durationUnit.orEmpty()} ${durationUnitCamel.orEmpty()} ${period.orEmpty()} ${subscriptionPeriod.orEmpty()} ${subscriptionPeriodCamel.orEmpty()} ${billingCycle.orEmpty()} ${interval.orEmpty()} ${mapStringField("unit", "type", "interval").orEmpty()}".uppercase()
+        val unitCount = maxOf(durationValue, durationValueCamel, intervalCount, intervalCountCamel, mapIntField("value", "count", "amount"))
+        if (unitCount > 0 && (unitHint.contains("MONTH") || unitHint.contains("شهر"))) {
+            return unitCount
+        }
+        val rawDur = durationText()?.trim()?.uppercase().orEmpty()
+        if (rawDur.isBlank()) return 0
+        Regex("^(\\d+)\\s*[\\-_]*\\s*(MONTHS?|M|شهر|أشهر|شهور|شهراً)$").find(rawDur)?.let { mr ->
+            return mr.groupValues[1].toIntOrNull() ?: 0
+        }
+        val numOnly = rawDur.toIntOrNull()
+        if (numOnly != null && numOnly > 0) {
+            if (unitHint.contains("MONTH") || unitHint.contains("شهر")) {
+                return numOnly
+            }
+        }
+        return 0
+    }
+
+    fun resolvedDurationDays(): Int {
+        val explicit = maxOf(durationDays, durationDaysCamel, days, planDays, mapIntField("days", "duration_days", "durationDays"))
+        if (explicit > 0) return explicit
+        val unitHint = "${durationType.orEmpty()} ${durationUnit.orEmpty()} ${durationUnitCamel.orEmpty()} ${period.orEmpty()} ${subscriptionPeriod.orEmpty()} ${subscriptionPeriodCamel.orEmpty()} ${billingCycle.orEmpty()} ${interval.orEmpty()} ${mapStringField("unit", "type", "interval").orEmpty()}".uppercase()
+        val unitCount = maxOf(durationValue, durationValueCamel, intervalCount, intervalCountCamel, mapIntField("value", "count", "amount"))
+        if (unitCount > 0 && (unitHint.contains("DAY") || unitHint.contains("يوم"))) {
+            return unitCount
+        }
+        val rawDur = durationText()?.trim()?.uppercase().orEmpty()
+        if (rawDur.isBlank()) return 0
+        Regex("^(\\d+)\\s*[\\-_]*\\s*(DAYS?|D|يوم|أيام|يوماً)$").find(rawDur)?.let { mr ->
+            return mr.groupValues[1].toIntOrNull() ?: 0
+        }
+        val numOnly = rawDur.toIntOrNull()
+        if (numOnly != null && numOnly > 0) {
+            if (unitHint.contains("DAY") || unitHint.contains("يوم")) {
+                return numOnly
+            }
+        }
+        return 0
+    }
+
+    fun resolvedDurationMinutes(): Long {
+        val explicit = maxOf(durationMinutes, durationMinutesCamel, minutes, mapIntField("minutes", "duration_minutes", "durationMinutes").toLong())
+        if (explicit > 0L) return explicit
+        val unitHint = "${durationType.orEmpty()} ${durationUnit.orEmpty()} ${durationUnitCamel.orEmpty()} ${period.orEmpty()} ${interval.orEmpty()} ${mapStringField("unit", "type", "interval").orEmpty()}".uppercase()
+        val unitCount = maxOf(durationValue, durationValueCamel, intervalCount, intervalCountCamel, mapIntField("value", "count", "amount"))
+        if (unitCount > 0 && (unitHint.contains("MIN") || unitHint.contains("دقيق"))) {
+            return unitCount.toLong()
+        }
+        val rawDur = durationText()?.trim()?.uppercase().orEmpty()
+        if (rawDur.isBlank()) return 0L
+        Regex("^(\\d+)\\s*[\\-_]*\\s*(MINUTES?|MINS?|MINT|دقيقة|دقائق)$").find(rawDur)?.let { mr ->
+            return mr.groupValues[1].toLongOrNull() ?: 0L
+        }
+        return 0L
+    }
+
+    fun resolvedRemainingMillis(): Long? {
+        val secs = remainingSeconds ?: remainingSecondsCamel ?: expiresInSeconds ?: expiresInSecondsCamel
+        if (secs != null && secs > 0L) return secs * 1000L
+        val remMins = remainingMinutes ?: remainingMinutesCamel ?: expiresInMinutes ?: expiresInMinutesCamel
+        if (remMins != null && remMins > 0L) return remMins * 60_000L
+        val remDays = remainingDays ?: remainingDaysCamel ?: expiresInDays ?: expiresInDaysCamel
+        if (remDays != null && remDays > 0) return remDays * 86_400_000L
+        return null
+    }
 }
 
 interface SubscriptionApiService {

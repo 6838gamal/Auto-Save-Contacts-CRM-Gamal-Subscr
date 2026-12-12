@@ -213,6 +213,18 @@ abstract class AppDatabase : RoomDatabase() {
                             SELECT `expiresAt` FROM `subscription_codes_table`
                             WHERE `subscription_codes_table`.`code` = `user_device_profiles_table`.`activeCode`
                             LIMIT 1
+                        ),
+                        `remainingMinutes` = COALESCE(
+                            (
+                                SELECT CASE
+                                    WHEN `expiresAt` IS NOT NULL THEN MAX(0, (`expiresAt` - (CAST(strftime('%s', 'now') AS INTEGER) * 1000)) / 60000)
+                                    ELSE MAX(0, `durationMinutes`)
+                                END
+                                FROM `subscription_codes_table`
+                                WHERE `subscription_codes_table`.`code` = `user_device_profiles_table`.`activeCode`
+                                LIMIT 1
+                            ),
+                            0
                         )
                     WHERE `activeCode` IS NOT NULL AND `activeCode` != ''
                     """.trimIndent()

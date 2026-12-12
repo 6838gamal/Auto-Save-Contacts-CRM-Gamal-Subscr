@@ -224,7 +224,8 @@ object UserIdentityManager {
     ) = withContext(Dispatchers.IO) {
         profileMutex.withLock {
             val profileDao = db.userDeviceProfileDao()
-            val existing = profileDao.getProfile(snapshot.userId)
+            val existing = profileDao.findByCurrentUserId(snapshot.userId)
+                ?: profileDao.getProfile(snapshot.userId)
             val normalizedNewCode = activeCode?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
             val resolvedActiveCode = when {
                 clearActiveCode -> null
@@ -247,8 +248,11 @@ object UserIdentityManager {
             } else {
                 now
             }
+            val computedRemainingMinutes = existing?.subscriptionExpiresAt?.let { exp ->
+                ((exp - now) / 60_000L).coerceAtLeast(0L)
+            } ?: (existing?.remainingMinutes ?: 0L)
             val profile = UserDeviceProfileEntity(
-                userId = snapshot.userId,
+                userId = existing?.userId ?: snapshot.userId,
                 androidId = snapshot.androidId,
                 installUuid = snapshot.installUuid,
                 deviceModel = snapshot.deviceModel,
@@ -264,7 +268,7 @@ object UserIdentityManager {
                 currentUserId = existing?.currentUserId?.ifBlank { snapshot.userId } ?: snapshot.userId,
                 subscriptionStartedAt = existing?.subscriptionStartedAt,
                 subscriptionExpiresAt = existing?.subscriptionExpiresAt,
-                remainingMinutes = existing?.remainingMinutes ?: 0L,
+                remainingMinutes = computedRemainingMinutes,
                 restoreCount = existing?.restoreCount ?: 0,
                 lastRestoredAt = existing?.lastRestoredAt,
                 suspendedAt = existing?.suspendedAt,

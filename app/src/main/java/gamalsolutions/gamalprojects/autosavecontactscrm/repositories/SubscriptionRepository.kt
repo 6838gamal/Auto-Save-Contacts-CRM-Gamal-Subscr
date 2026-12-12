@@ -565,10 +565,55 @@ class SubscriptionRepository(
             if (codeBoundUid != null && codeBoundUid != currentUserId) {
                 return@withContext false
             }
+            syncProfileRemainingMinutes(profile, effectiveExpiresAt, nowMillis)
             return@withContext true
         }
 
-        profile?.activeCode?.isNotBlank() == true && profile.subscriptionExpiresAt != null && nowMillis < profile.subscriptionExpiresAt
+        val profileActive = profile?.activeCode?.isNotBlank() == true &&
+            profile.subscriptionExpiresAt != null &&
+            nowMillis < profile.subscriptionExpiresAt
+        if (profileActive) {
+            syncProfileRemainingMinutes(profile, effectiveExpiresAt, nowMillis)
+        }
+        profileActive
+    }
+
+    private suspend fun syncProfileRemainingMinutes(
+        profile: UserDeviceProfileEntity?,
+        effectiveExpiresAt: Long?,
+        nowMillis: Long
+    ) {
+        if (profile == null || effectiveExpiresAt == null) return
+        val latestRemaining = ((effectiveExpiresAt - nowMillis) / 60_000L).coerceAtLeast(0L)
+        if (profile.remainingMinutes != latestRemaining || profile.subscriptionExpiresAt != effectiveExpiresAt) {
+            profileDao.updateAfterEvent(
+                userId = profile.userId,
+                accountStatus = profile.accountStatus,
+                currentUserId = profile.currentUserId.ifBlank { profile.userId },
+                activeCode = profile.activeCode,
+                subscriptionStartedAt = profile.subscriptionStartedAt,
+                subscriptionExpiresAt = effectiveExpiresAt,
+                remainingMinutes = latestRemaining,
+                restoreCount = profile.restoreCount,
+                lastRestoredAt = profile.lastRestoredAt,
+                suspendedAt = profile.suspendedAt,
+                restoreRequestedAt = profile.restoreRequestedAt,
+                lastSeenAt = maxOf(profile.lastSeenAt, nowMillis)
+            )
+        }
+    }
+
+    suspend fun refreshStoredRemainingMinutes(
+        userId: String,
+        nowMillis: Long = timeProvider.wallClock()
+    ) = withContext(Dispatchers.IO) {
+        val profile = profileDao.findByCurrentOrOriginalUserId(userId) ?: return@withContext
+        if (profile.accountStatus != SubscriptionConstants.ACCOUNT_STATUS_ACTIVE) return@withContext
+        val activeCodeKey = profile.activeCode?.takeIf { it.isNotBlank() }
+            ?: settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
+        val cachedCode = activeCodeKey?.takeIf { it.isNotBlank() }?.let { codeDao.getCode(it) }
+        val effectiveExpires = profile.subscriptionExpiresAt ?: cachedCode?.expiresAt ?: return@withContext
+        syncProfileRemainingMinutes(profile, effectiveExpires, nowMillis)
     }
 
     private suspend fun handleExpirationOnce(
@@ -718,8 +763,9 @@ class SubscriptionRepository(
                         if (isSubscriptionActive(snapshot.userId, context, now)) {
                             val subDeleted = settingDao.getSetting(KEY_SUB_DELETED)?.value?.toIntOrNull() ?: 0
                             val dbCount = contactDao.getContactsCountSync()
+                            val refreshedProfile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId) ?: profile
                             return@withContext LocalAccessDecision(
-                                activeInfo = cached.toActiveInfo(snapshot, currentlySaved = dbCount, storedSubDeleted = subDeleted, profile = profile),
+                                activeInfo = cached.toActiveInfo(snapshot, currentlySaved = dbCount, storedSubDeleted = subDeleted, profile = refreshedProfile),
                                 freeAccessState = freeState,
                                 isAllowed = true,
                                 errorMessage = null
@@ -1184,14 +1230,19 @@ class SubscriptionRepository(
                         }
 
                         val verifyBody = if (verifyResp?.isSuccessful == true) verifyResp.body() else null
-                        val verifyExplicitReject = verifyBody != null && (
-                            (!verifyBody.boundUserId.isNullOrBlank() && verifyBody.boundUserId != snapshot.userId) ||
-                                verifyBody.status.trim().lowercase() in setOf("expired", "revoked", "suspended", "rejected", "cancelled", "canceled") ||
-                                (!verifyBody.isSubscribed && !verifyBody.isActive && verifyBody.message.isNotBlank())
+                        val mergedVerifyBody = verifyBody?.let { v ->
+                            val sameConnect = connectBody.resolvedCode().isBlank() ||
+                                connectBody.resolvedCode().equals(recoveredCode, ignoreCase = true)
+                            if (sameConnect) mergePayloadWithFallback(v, connectBody) else v
+                        }
+                        val verifyExplicitReject = mergedVerifyBody != null && (
+                            (!mergedVerifyBody.boundUserId.isNullOrBlank() && mergedVerifyBody.boundUserId != snapshot.userId) ||
+                                mergedVerifyBody.status.trim().lowercase() in setOf("expired", "revoked", "suspended", "rejected", "cancelled", "canceled") ||
+                                (!mergedVerifyBody.isSubscribed && !mergedVerifyBody.isActive && mergedVerifyBody.message.isNotBlank())
                             )
-                        if (verifyBody != null) {
+                        if (mergedVerifyBody != null) {
                             val verifyFailure = validateApiStatusFlags(
-                                body = verifyBody,
+                                body = mergedVerifyBody,
                                 localUsed = maxOf(0, connectBody.usedContacts),
                                 existingExpiresAt = cachedCode?.expiresAt,
                                 currentUserId = snapshot.userId
@@ -1200,12 +1251,12 @@ class SubscriptionRepository(
                                 settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, ""))
                                 val info = persistActiveSubscription(
                                     fallbackCode = recoveredCode,
-                                    body = verifyBody,
+                                    body = mergedVerifyBody,
                                     snapshot = snapshot,
-                                    existingUsed = maxOf(connectBody.usedContacts, verifyBody.usedContacts),
+                                    existingUsed = maxOf(connectBody.usedContacts, mergedVerifyBody.usedContacts),
                                     existingExpiresAt = cachedCode?.expiresAt,
-                                    boundAccountId = verifyBody.accountId?.takeIf { it.isNotBlank() } ?: serverAcctId,
-                                    accountType = verifyBody.accountType?.takeIf {
+                                    boundAccountId = mergedVerifyBody.accountId?.takeIf { it.isNotBlank() } ?: serverAcctId,
+                                    accountType = mergedVerifyBody.accountType?.takeIf {
                                         it.isNotBlank() && it != SubscriptionConstants.ACCOUNT_TYPE_PENDING
                                     } ?: serverAcctType
                                 )
@@ -1264,7 +1315,14 @@ class SubscriptionRepository(
             )
 
             if (response.isSuccessful) {
-                val body = response.body()
+                val rawBody = response.body()
+                val body = rawBody?.let { v ->
+                    val sameConnect = connectBody != null && (
+                        connectBody.resolvedCode().isBlank() ||
+                            connectBody.resolvedCode().equals(activeCodeKey, ignoreCase = true)
+                        )
+                    if (sameConnect) mergePayloadWithFallback(v, connectBody) else v
+                }
                 val failureReason = validateApiStatusFlags(
                     body = body,
                     localUsed = cachedUsedQuota,
@@ -1361,8 +1419,10 @@ class SubscriptionRepository(
             null
         }
         if (eligibleCached != null) {
+            syncProfileRemainingMinutes(profile, effectiveExpires, now)
+            val refreshedProfile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId) ?: profile
             return SessionVerifyOutcome(
-                activeInfo = eligibleCached.toActiveInfo(snapshot, currentlySaved = freeState.currentlySavedContacts, storedSubDeleted = subDeleted, profile = profile),
+                activeInfo = eligibleCached.toActiveInfo(snapshot, currentlySaved = freeState.currentlySavedContacts, storedSubDeleted = subDeleted, profile = refreshedProfile),
                 freeAccessState = freeState,
                 isAllowed = true,
                 dbStatus = offlineStatus,
@@ -2505,18 +2565,68 @@ class SubscriptionRepository(
         return sb.toString()
     }
 
+    private fun mergePayloadWithFallback(
+        primary: SubscriptionApiResponse,
+        secondary: SubscriptionApiResponse?
+    ): SubscriptionApiResponse {
+        if (secondary == null) return primary
+        val pDesc = primary.resolvedPlanDescriptor()
+        val sDesc = secondary.resolvedPlanDescriptor()
+        val pLabel = primary.resolvedPlanLabel()
+        val sLabel = secondary.resolvedPlanLabel()
+        val pMonths = extractMonthsFromBody(primary)
+        val sMonths = extractMonthsFromBody(secondary)
+        val pDays = primary.resolvedDurationDays()
+        val sDays = secondary.resolvedDurationDays()
+        val pMins = primary.resolvedDurationMinutes()
+        val sMins = secondary.resolvedDurationMinutes()
+        val pRemMillis = primary.resolvedRemainingMillis()
+        val sRemMillis = secondary.resolvedRemainingMillis()
+        val pTierHint = resolvePlanTier(
+            planType = pDesc,
+            planLabel = pLabel,
+            durationMonths = pMonths,
+            durationDays = pDays,
+            durationMinutes = pMins
+        )
+        val mergedDescriptor = if (pTierHint != SubscriptionPlanTier.TIMED || sDesc.isBlank()) {
+            pDesc
+        } else {
+            listOf(pDesc, sDesc).filter { it.isNotBlank() }.distinct().joinToString(" ")
+        }
+        return primary.copy(
+            code = primary.resolvedCode().ifBlank { secondary.resolvedCode() },
+            planLabel = pLabel.ifBlank { sLabel },
+            planType = mergedDescriptor.ifBlank { null },
+            durationMonths = if (pMonths > 0) pMonths else sMonths,
+            durationDays = if (pDays > 0) pDays else sDays,
+            durationMinutes = if (pMins > 0L) pMins else sMins,
+            remainingSeconds = primary.remainingSeconds
+                ?: pRemMillis?.let { it / 1000L }
+                ?: sRemMillis?.let { it / 1000L },
+            activatedAt = primary.resolvedActivatedAt() ?: secondary.resolvedActivatedAt(),
+            expiresAt = primary.resolvedExpiresAt() ?: secondary.resolvedExpiresAt(),
+            maxContacts = primary.maxContacts?.takeIf { it > 0 } ?: secondary.maxContacts?.takeIf { it > 0 },
+            accountId = primary.accountId?.takeIf { it.isNotBlank() } ?: secondary.accountId?.takeIf { it.isNotBlank() },
+            accountType = primary.accountType?.takeIf { it.isNotBlank() } ?: secondary.accountType?.takeIf { it.isNotBlank() },
+            accountStatus = primary.accountStatus?.takeIf { it.isNotBlank() } ?: secondary.accountStatus?.takeIf { it.isNotBlank() }
+        )
+    }
+
     private fun resolvePlanTier(
         planType: String?,
         planLabel: String?,
         durationMonths: Int,
         durationDays: Int,
         durationMinutes: Long,
-        actualSpanMillis: Long? = null
+        actualSpanMillis: Long? = null,
+        cachedDurationMinutes: Long = 0L
     ): SubscriptionPlanTier {
-        val spanMinutes = actualSpanMillis?.takeIf { it > 0L }?.let { it / 60_000L } ?: 0L
-        val spanDays = actualSpanMillis?.takeIf { it > 0L }?.let { (it / 86_400_000L).toInt() } ?: 0
+        val roundedSpanDays = actualSpanMillis?.takeIf { it > 0L }?.let {
+            ((it + 43_200_000L) / 86_400_000L).toInt()
+        } ?: 0
 
-        // 1. Explicit numeric fields ALWAYS take strict precedence over fuzzy text descriptors
+        // 1. Explicit server numeric fields ALWAYS take strict precedence over cached or fuzzy descriptors
         if (durationMonths > 0) {
             return when (durationMonths) {
                 12 -> SubscriptionPlanTier.TWELVE_MONTHS
@@ -2541,53 +2651,68 @@ class SubscriptionRepository(
                 else -> SubscriptionPlanTier.TIMED
             }
         }
-        if (spanDays > 0) {
-            return when (spanDays) {
-                in 350..380 -> SubscriptionPlanTier.TWELVE_MONTHS
-                in 140..165 -> SubscriptionPlanTier.FIVE_MONTHS
-                in 27..33 -> SubscriptionPlanTier.ONE_MONTH
-                else -> SubscriptionPlanTier.TIMED
+
+        // 2. Authoritative timestamp span (expiresAt - activatedAt) beats stale cached minutes/labels
+        if (roundedSpanDays > 0) {
+            when (roundedSpanDays) {
+                in 350..380 -> return SubscriptionPlanTier.TWELVE_MONTHS
+                in 140..165 -> return SubscriptionPlanTier.FIVE_MONTHS
+                in 27..33 -> return SubscriptionPlanTier.ONE_MONTH
             }
         }
-        if (spanMinutes > 0L) {
-            return SubscriptionPlanTier.TIMED
-        }
 
-        // 2. Fallback to strict token/boundary text inspection only when no numeric duration exists
+        // 3. Strict token/boundary text inspection (guarded against stale wider-tier labels)
         val raw = normalizeDigitsOnlyForTokens("${planType.orEmpty()} ${planLabel.orEmpty()}")
             .trim()
             .uppercase()
-        if (raw.isBlank()) return SubscriptionPlanTier.TIMED
+        if (raw.isNotBlank()) {
+            val allow12MonthText = roundedSpanDays == 0 || roundedSpanDays > 185
+            if (allow12MonthText) {
+                val matches12Months = Regex("(?<![\\d.])12\\s*[\\-_]*\\s*(MONTHS?|M|شهر|أشهر|شهور|شهراً)(?![A-Z\\d])").containsMatchIn(raw) ||
+                    Regex("(?<![A-Z\\d])(TWELVE[\\s_\\-]*MONTHS?|ANNUAL(LY)?|YEAR(LY)?)(?![A-Z\\d])").containsMatchIn(raw) ||
+                    raw.contains("سنة") ||
+                    raw.contains("سنوي") ||
+                    raw == "12"
+                if (matches12Months) return SubscriptionPlanTier.TWELVE_MONTHS
+            }
 
-        val matches12Months = Regex("(?<![\\d.])12\\s*[\\-_]*\\s*(MONTHS?|M|شهر|أشهر|شهور|شهراً)(?![A-Z\\d])").containsMatchIn(raw) ||
-            Regex("(?<![A-Z\\d])(TWELVE[\\s_\\-]*MONTHS?|ANNUAL(LY)?|YEAR(LY)?)(?![A-Z\\d])").containsMatchIn(raw) ||
-            raw.contains("سنة") ||
-            raw.contains("سنوي") ||
-            raw == "12"
-        if (matches12Months) return SubscriptionPlanTier.TWELVE_MONTHS
+            val allow5MonthText = roundedSpanDays == 0 || roundedSpanDays > 45
+            if (allow5MonthText) {
+                val matches5Months = Regex("(?<![\\d.])5\\s*[\\-_]*\\s*(MONTHS?|M|أشهر|شهور|شهر)(?![A-Z\\d])").containsMatchIn(raw) ||
+                    Regex("(?<![A-Z\\d])FIVE[\\s_\\-]*MONTHS?(?![A-Z\\d])").containsMatchIn(raw) ||
+                    raw == "5"
+                if (matches5Months) return SubscriptionPlanTier.FIVE_MONTHS
+            }
 
-        val matches5Months = Regex("(?<![\\d.])5\\s*[\\-_]*\\s*(MONTHS?|M|أشهر|شهور|شهر)(?![A-Z\\d])").containsMatchIn(raw) ||
-            Regex("(?<![A-Z\\d])FIVE[\\s_\\-]*MONTHS?(?![A-Z\\d])").containsMatchIn(raw) ||
-            raw == "5"
-        if (matches5Months) return SubscriptionPlanTier.FIVE_MONTHS
+            val matches1Month = Regex("(?<![\\d.])1\\s*[\\-_]*\\s*(MONTH|M|شهر)(?![A-Z\\d])").containsMatchIn(raw) ||
+                Regex("(?<![\\d.])(28|29|30|31)\\s*[\\-_]*\\s*(DAYS?|D|يوم|أيام|يوماً)(?![A-Z\\d])").containsMatchIn(raw) ||
+                Regex("(?<![A-Z\\d])(ONE[\\s_\\-]*MONTH|MONTHLY|MONTH|M1)(?![A-Z\\d])").containsMatchIn(raw) ||
+                Regex("(?<![\\d\\p{L}])(ال)?شهر(?![\\d\\p{L}])").containsMatchIn(raw) ||
+                raw.contains("شهر واحد") ||
+                raw.contains("شهري") ||
+                raw == "1"
+            if (matches1Month) return SubscriptionPlanTier.ONE_MONTH
+        }
 
-        val matches1Month = Regex("(?<![\\d.])1\\s*[\\-_]*\\s*(MONTH|M|شهر)(?![A-Z\\d])").containsMatchIn(raw) ||
-            Regex("(?<![A-Z\\d])(ONE[\\s_\\-]*MONTH|MONTHLY)(?![A-Z\\d])").containsMatchIn(raw) ||
-            raw.contains("شهر واحد") ||
-            raw.contains("شهري") ||
-            raw == "1"
-        if (matches1Month) return SubscriptionPlanTier.ONE_MONTH
+        // 4. Cached durationMinutes only if no shorter authoritative span contradicted it
+        if (cachedDurationMinutes > 0L && roundedSpanDays == 0) {
+            return when (cachedDurationMinutes) {
+                in 500_000L..550_000L -> SubscriptionPlanTier.TWELVE_MONTHS
+                in 200_000L..240_000L -> SubscriptionPlanTier.FIVE_MONTHS
+                in 38_000L..47_000L -> SubscriptionPlanTier.ONE_MONTH
+                else -> SubscriptionPlanTier.TIMED
+            }
+        }
 
         return SubscriptionPlanTier.TIMED
     }
 
     private fun extractMonthsFromBody(body: SubscriptionApiResponse): Int {
-        return maxOf(body.durationMonths, body.months)
+        return body.resolvedDurationMonths()
     }
 
     private fun extractPlanDescriptor(body: SubscriptionApiResponse): String {
-        return listOfNotNull(body.planType, body.codeType, body.subscriptionType, body.plan)
-            .joinToString(" ")
+        return body.resolvedPlanDescriptor()
     }
 
     private fun addCalendarMonths(startMillis: Long, months: Int): Long {
@@ -2605,19 +2730,30 @@ class SubscriptionRepository(
     ): Long? {
         val now = timeProvider.wallClock()
         normalizeEpochMillis(body.resolvedExpiresAt())?.let { return it }
-        body.remainingSeconds?.takeIf { it > 0L }?.let { return now + it * 1000L }
-        body.expiresInSeconds?.takeIf { it > 0L }?.let { return now + it * 1000L }
-        if (body.durationMinutes > 0L) {
-            return activatedAt + body.durationMinutes * 60_000L
+        body.resolvedRemainingMillis()?.takeIf { it > 0L }?.let { return now + it }
+        val bodyMinutes = body.resolvedDurationMinutes()
+        if (bodyMinutes > 0L) {
+            return activatedAt + bodyMinutes * 60_000L
         }
-        if (body.durationDays > 0) {
-            return activatedAt + body.durationDays * 86_400_000L
+        val bodyDays = body.resolvedDurationDays()
+        if (bodyDays > 0) {
+            return activatedAt + bodyDays * 86_400_000L
         }
         val monthsCount = extractMonthsFromBody(body)
         if (monthsCount > 0) {
             return addCalendarMonths(activatedAt, monthsCount)
         }
-        normalizeEpochMillis(existingExpiresAt)?.let { return it }
+        val existingExp = normalizeEpochMillis(existingExpiresAt)
+        val hasServerPlanHint = body.resolvedPlanLabel().isNotBlank() || extractPlanDescriptor(body).isNotBlank()
+        if (existingExp != null) {
+            val existingSpanDays = (existingExp - activatedAt) / 86_400_000L
+            val contradictsServerTier = hasServerPlanHint &&
+                tier.expectedMonths > 0 &&
+                kotlin.math.abs(existingSpanDays - tier.fallbackDays) > 45L
+            if (!contradictsServerTier) {
+                return existingExp
+            }
+        }
         if (tier.expectedMonths > 0) {
             return addCalendarMonths(activatedAt, tier.expectedMonths)
         }
@@ -2645,16 +2781,15 @@ class SubscriptionRepository(
             return body.message.ifBlank { "كود الاشتراك غير صحيح أو منتهي الصلاحية." }
         }
         val now = timeProvider.wallClock()
-        val activatedAt = normalizeEpochMillis(body.activatedAt) ?: now
+        val activatedAt = normalizeEpochMillis(body.resolvedActivatedAt()) ?: now
         val explicitSpan = normalizeEpochMillis(body.resolvedExpiresAt())?.let { (it - activatedAt).takeIf { d -> d > 0L } }
-            ?: body.remainingSeconds?.takeIf { it > 0L }?.let { it * 1000L }
-            ?: body.expiresInSeconds?.takeIf { it > 0L }?.let { it * 1000L }
+            ?: body.resolvedRemainingMillis()
         val tier = resolvePlanTier(
             planType = extractPlanDescriptor(body),
-            planLabel = body.planLabel,
+            planLabel = body.resolvedPlanLabel(),
             durationMonths = extractMonthsFromBody(body),
-            durationDays = body.durationDays,
-            durationMinutes = body.durationMinutes,
+            durationDays = body.resolvedDurationDays(),
+            durationMinutes = body.resolvedDurationMinutes(),
             actualSpanMillis = explicitSpan
         )
         val resolvedExpiresAt = resolveExpiresAt(body, activatedAt, tier, existingExpiresAt)
@@ -2866,20 +3001,45 @@ class SubscriptionRepository(
         val resolvedCode = body.resolvedCode().ifBlank { fallbackCode }.uppercase()
         val existingEntity = codeDao.getCode(resolvedCode)
         val existingProfile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
-        val activatedAt = normalizeEpochMillis(body.activatedAt) ?: existingEntity?.activatedAt ?: now
-        val candidateExistingExpiry = normalizeEpochMillis(existingExpiresAt ?: existingEntity?.expiresAt)
+        val serverActivatedAt = normalizeEpochMillis(body.resolvedActivatedAt())
+        val serverExpiresAtRaw = normalizeEpochMillis(body.resolvedExpiresAt())
+        val cachedExpiry = existingEntity?.expiresAt
+        val cachedActivatedAt = existingEntity?.activatedAt
+        val isTermChanged = serverActivatedAt == null &&
+            cachedExpiry != null &&
+            serverExpiresAtRaw != null && (
+                serverExpiresAtRaw > cachedExpiry + 86_400_000L ||
+                    (serverExpiresAtRaw < cachedExpiry - 86_400_000L &&
+                        (serverExpiresAtRaw - now) in 1L..(40L * 86_400_000L) &&
+                        cachedActivatedAt != null &&
+                        (serverExpiresAtRaw - cachedActivatedAt) > 45L * 86_400_000L)
+                )
+        val activatedAt = serverActivatedAt
+            ?: if (isTermChanged) now else (cachedActivatedAt ?: now)
+        val candidateExistingExpiry = if (isTermChanged) null else normalizeEpochMillis(existingExpiresAt ?: cachedExpiry)
 
-        val bodyExplicitSpan = normalizeEpochMillis(body.resolvedExpiresAt())?.let { (it - activatedAt).takeIf { d -> d > 0L } }
-            ?: body.remainingSeconds?.takeIf { it > 0L }?.let { it * 1000L }
-            ?: body.expiresInSeconds?.takeIf { it > 0L }?.let { it * 1000L }
+        val bodyExplicitSpan = serverExpiresAtRaw?.let { (it - activatedAt).takeIf { d -> d > 0L } }
+            ?: body.resolvedRemainingMillis()
+        val bodyDescriptor = extractPlanDescriptor(body)
+        val bodyPlanLabel = body.resolvedPlanLabel()
+        val monthsCount = extractMonthsFromBody(body)
+        val bodyDays = body.resolvedDurationDays()
+        val bodyMinutes = body.resolvedDurationMinutes()
+        val hasServerPlanInfo = bodyPlanLabel.isNotBlank() ||
+            bodyDescriptor.isNotBlank() ||
+            monthsCount > 0 ||
+            bodyDays > 0 ||
+            bodyMinutes > 0L ||
+            bodyExplicitSpan != null
 
         val fallbackGuessTier = resolvePlanTier(
-            planType = extractPlanDescriptor(body),
-            planLabel = body.planLabel.ifBlank { existingEntity?.label.orEmpty() },
-            durationMonths = extractMonthsFromBody(body),
-            durationDays = body.durationDays,
-            durationMinutes = body.durationMinutes.takeIf { it > 0L } ?: (existingEntity?.durationMinutes ?: 0L),
-            actualSpanMillis = bodyExplicitSpan ?: candidateExistingExpiry?.let { (it - activatedAt).takeIf { d -> d > 0L } }
+            planType = bodyDescriptor,
+            planLabel = if (hasServerPlanInfo) bodyPlanLabel else existingEntity?.label.orEmpty(),
+            durationMonths = monthsCount,
+            durationDays = bodyDays,
+            durationMinutes = bodyMinutes,
+            actualSpanMillis = bodyExplicitSpan ?: candidateExistingExpiry?.let { (it - activatedAt).takeIf { d -> d > 0L } },
+            cachedDurationMinutes = if (hasServerPlanInfo) 0L else (existingEntity?.durationMinutes ?: 0L)
         )
 
         val expiresAt = resolveExpiresAt(
@@ -2890,17 +3050,17 @@ class SubscriptionRepository(
         )
 
         val finalSpanMillis = expiresAt?.let { (it - activatedAt).takeIf { d -> d > 0L } }
-        val monthsCount = extractMonthsFromBody(body)
         val resolvedTier = resolvePlanTier(
-            planType = extractPlanDescriptor(body),
-            planLabel = body.planLabel.ifBlank { existingEntity?.label.orEmpty() },
+            planType = bodyDescriptor,
+            planLabel = if (hasServerPlanInfo) bodyPlanLabel else existingEntity?.label.orEmpty(),
             durationMonths = monthsCount,
-            durationDays = body.durationDays,
-            durationMinutes = body.durationMinutes.takeIf { it > 0L } ?: (existingEntity?.durationMinutes ?: 0L),
-            actualSpanMillis = finalSpanMillis
+            durationDays = bodyDays,
+            durationMinutes = bodyMinutes,
+            actualSpanMillis = finalSpanMillis,
+            cachedDurationMinutes = if (finalSpanMillis != null || hasServerPlanInfo) 0L else (existingEntity?.durationMinutes ?: 0L)
         )
         val resolvedMinutes = when {
-            body.durationMinutes > 0L -> body.durationMinutes
+            bodyMinutes > 0L -> bodyMinutes
             finalSpanMillis != null -> (finalSpanMillis / 60_000L).coerceAtLeast(1L)
             resolvedTier.fallbackDays > 0L -> resolvedTier.fallbackDays * 1440L
             else -> existingEntity?.durationMinutes ?: 0L
@@ -2911,29 +3071,36 @@ class SubscriptionRepository(
             monthsCount == 1 -> "باقة شهر واحد"
             monthsCount in 2..10 -> "باقة $monthsCount أشهر"
             monthsCount >= 11 -> "باقة $monthsCount شهراً"
-            body.durationDays == 1 -> "باقة يوم واحد"
-            body.durationDays in 2..10 -> "باقة ${body.durationDays} أيام"
-            body.durationDays >= 11 -> "باقة ${body.durationDays} يوماً"
-            body.durationMinutes > 0L -> "باقة ${body.durationMinutes} دقيقة"
+            bodyDays == 1 -> "باقة يوم واحد"
+            bodyDays in 2..10 -> "باقة $bodyDays أيام"
+            bodyDays >= 11 -> "باقة $bodyDays يوماً"
+            bodyMinutes > 0L -> "باقة $bodyMinutes دقيقة"
             body.isTrial -> "باقة تجريبية"
             else -> resolvedTier.displayTitle
         }
-        val descriptorFallback = listOfNotNull(body.plan, body.planType, body.codeType, body.subscriptionType)
+        val descriptorFallback = listOfNotNull(body.plan, body.planType, body.planTypeCamel, body.codeType, body.subscriptionType, body.tier)
             .firstOrNull { it.isNotBlank() && !it.equals("SUBSCRIBED", ignoreCase = true) }
         val existingLabel = existingEntity?.label.orEmpty().trim()
-        val existingTier = existingEntity?.let {
+        val existingLabelTier = existingLabel.takeIf { it.isNotBlank() }?.let {
             resolvePlanTier(
-                planType = it.label,
-                planLabel = it.label,
+                planType = it,
+                planLabel = it,
                 durationMonths = 0,
                 durationDays = 0,
-                durationMinutes = it.durationMinutes
+                durationMinutes = 0L
             )
         }
+        val existingLabelContradictsSpan = existingLabelTier != null &&
+            existingLabelTier != SubscriptionPlanTier.TIMED &&
+            finalSpanMillis != null &&
+            kotlin.math.abs((finalSpanMillis / 86_400_000L) - existingLabelTier.fallbackDays) > 40L
+        val existingLabelCompatible = existingLabel.isNotBlank() &&
+            !existingLabelContradictsSpan &&
+            (existingLabelTier == resolvedTier || (existingLabelTier == SubscriptionPlanTier.TIMED && resolvedTier == SubscriptionPlanTier.TIMED))
         val label = when {
-            body.planLabel.isNotBlank() -> body.planLabel
-            existingLabel.isNotBlank() && (resolvedTier == SubscriptionPlanTier.TIMED || existingTier == resolvedTier) -> existingLabel
-            monthsCount > 0 || body.durationDays > 0 || body.durationMinutes > 0L || resolvedTier != SubscriptionPlanTier.TIMED -> dynamicFallbackLabel
+            bodyPlanLabel.isNotBlank() -> bodyPlanLabel
+            existingLabelCompatible -> existingLabel
+            monthsCount > 0 || bodyDays > 0 || bodyMinutes > 0L || resolvedTier != SubscriptionPlanTier.TIMED -> dynamicFallbackLabel
             else -> descriptorFallback ?: dynamicFallbackLabel
         }
         val boundUser = body.boundUserId?.ifBlank { null } ?: snapshot.userId
@@ -3058,12 +3225,34 @@ class SubscriptionRepository(
             planLabel = label,
             durationMonths = 0,
             durationDays = 0,
-            durationMinutes = durationMinutes,
-            actualSpanMillis = spanMillis
+            durationMinutes = 0L,
+            actualSpanMillis = spanMillis,
+            cachedDurationMinutes = durationMinutes
         )
+        val labelTextTier = label.takeIf { it.isNotBlank() }?.let {
+            resolvePlanTier(
+                planType = it,
+                planLabel = it,
+                durationMonths = 0,
+                durationDays = 0,
+                durationMinutes = 0L
+            )
+        }
+        val labelContradictsSpan = labelTextTier != null &&
+            labelTextTier != SubscriptionPlanTier.TIMED &&
+            spanMillis != null &&
+            kotlin.math.abs((spanMillis / 86_400_000L) - labelTextTier.fallbackDays) > 40L
+        val displayLabel = if (label.isBlank() ||
+            labelContradictsSpan ||
+            (tier != SubscriptionPlanTier.TIMED && labelTextTier != null && labelTextTier != SubscriptionPlanTier.TIMED && labelTextTier != tier)
+        ) {
+            tier.displayTitle
+        } else {
+            label
+        }
         return ActiveSubscriptionInfo(
             code = code,
-            label = label.ifBlank { tier.displayTitle },
+            label = displayLabel,
             planTier = tier,
             isLifetime = false,
             isSubscribed = isSubscribed,

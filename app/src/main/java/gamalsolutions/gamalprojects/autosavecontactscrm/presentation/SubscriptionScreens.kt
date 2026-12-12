@@ -58,7 +58,10 @@ internal fun localizedPlanTitle(info: ActiveSubscriptionInfo, language: AppLangu
     val customLabel = info.label.trim()
     val genericDefaults = setOf("باقة شهر واحد", "باقة 5 أشهر", "باقة 12 شهراً", "اشتراك محدد المدة")
     if (language == AppLanguage.ARABIC) {
-        return customLabel.ifBlank { info.planTier.displayTitle }
+        if (customLabel.isBlank() || (customLabel in genericDefaults && info.planTier != SubscriptionPlanTier.TIMED)) {
+            return info.planTier.displayTitle
+        }
+        return customLabel
     }
     if (customLabel.isNotBlank() && customLabel !in genericDefaults) {
         return customLabel

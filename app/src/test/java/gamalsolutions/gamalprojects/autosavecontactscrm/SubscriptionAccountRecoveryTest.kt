@@ -1,0 +1,491 @@
+package gamalsolutions.gamalprojects.autosavecontactscrm
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.provider.Settings
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.AppDatabase
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.DatabaseBackupHelper
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.TimeProvider
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserIdentityManager
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserNetworkSnapshot
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.ClientSyncBatchRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionActivateRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionApiResponse
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionApiService
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionConnectRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionReviewRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionUsageRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionVerifyRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ActivationResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.MigrationBindingResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ReactivationResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RestoreAccountResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.SubscriptionRepository
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import retrofit2.Response
+
+private class FakeTimeProvider(
+    initialWallClock: Long,
+    initialElapsedRealtime: Long = 10_000L
+) : TimeProvider {
+    private var wall: Long = initialWallClock
+    private var elapsed: Long = initialElapsedRealtime
+
+    override fun wallClock(): Long = wall
+    override fun elapsedRealtime(): Long = elapsed
+
+    fun setWallClock(newWallMillis: Long) {
+        wall = newWallMillis
+    }
+
+    fun advanceBy(deltaMillis: Long) {
+        wall += deltaMillis
+        elapsed += deltaMillis
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class SubscriptionAccountRecoveryTest {
+
+    private lateinit var context: Context
+    private lateinit var db: AppDatabase
+    private lateinit var clock: FakeTimeProvider
+
+    @Before
+    fun setup() {
+        context = ApplicationProvider.getApplicationContext()
+        context.getSharedPreferences("subscription_identity_prefs", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        context.getSharedPreferences("clock_guard_prefs", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        clock = FakeTimeProvider(initialWallClock = 1_750_000_000_000L, initialElapsedRealtime = 10_000L)
+        db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+    }
+
+    @After
+    fun teardown() {
+        db.close()
+    }
+
+    @Test
+    fun `first activation binds normalized account generates one-time RCV secret stores hash and logs two events`() = runTest {
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "device_owner_1")
+        val userId1 = UserIdentityManager.getStableUserId(context)
+        val expiresAt = clock.wallClock() + 30L * 86_400_000L
+        val repo = SubscriptionRepository(db, apiServiceOverride = stubApi("BIND-VIP-1", expiresAt), timeProvider = clock)
+
+        val result = repo.activateSubscriptionCode(
+            context = context,
+            rawCode = "BIND-VIP-1",
+            rawAccountInput = "  User.Name@Example.COM ",
+            requireAccountBinding = true
+        )
+        assertTrue(result is ActivationResult.Success)
+        val success = result as ActivationResult.Success
+        val secret = success.generatedRecoverySecret
+        assertNotNull(secret)
+        assertTrue(secret!!.matches(Regex("^RCV-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$")))
+        assertEquals("user.name@example.com", success.accountId)
+        assertEquals(SubscriptionConstants.ACCOUNT_TYPE_EMAIL, success.accountType)
+
+        val profile = db.userDeviceProfileDao().findByAccountId("user.name@example.com")
+        assertNotNull(profile)
+        assertEquals(userId1, profile!!.currentUserId)
+        assertEquals(SubscriptionConstants.ACCOUNT_STATUS_ACTIVE, profile.accountStatus)
+        assertEquals(SubscriptionConstants.hashRecoverySecret(secret), profile.recoverySecretHash)
+        // Plaintext secret is NEVER persisted
+        assertNotEquals(secret, profile.recoverySecretHash)
+
+        val history = db.subscriptionAuditLogDao().getHistoryForAccountSync("user.name@example.com", 20)
+        assertTrue(history.any { it.eventType == "CODE_ACTIVATED" })
+        assertTrue(history.any { it.eventType == "ACCOUNT_CREATED" })
+        assertTrue(repo.isSubscriptionActive(userId1, context, clock.wallClock()))
+
+        // Second device attempting to register same email with a different code is rejected
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "device_intruder_2")
+        val duplicateFail = repo.activateSubscriptionCode(
+            context = context,
+            rawCode = "OTHER-CODE-9",
+            rawAccountInput = "USER.NAME@EXAMPLE.COM",
+            requireAccountBinding = true
+        )
+        assertTrue(duplicateFail is ActivationResult.Failure)
+        assertFalse((duplicateFail as ActivationResult.Failure).isConnectionError)
+    }
+
+    @Test
+    fun `restore with wrong secret logs RESTORE_FAILED and returns failure`() = runTest {
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "device_wrong_secret")
+        val expiresAt = clock.wallClock() + 30L * 86_400_000L
+        val repo = SubscriptionRepository(db, apiServiceOverride = stubApi("CODE-A", expiresAt), timeProvider = clock)
+        repo.activateSubscriptionCode(context, "CODE-A", "owner@mail.com", requireAccountBinding = true)
+
+        val res = repo.restoreAccountBySecret(context, "RCV-DEAD-BEEF")
+        assertTrue(res is RestoreAccountResult.Failed)
+        assertEquals("رمز غير صحيح", (res as RestoreAccountResult.Failed).reason)
+
+        val userId = UserIdentityManager.getStableUserId(context)
+        val count = db.subscriptionAuditLogDao().countByEventType(userId, "RESTORE_FAILED")
+        assertEquals(1, count)
+    }
+
+    @Test
+    fun `restore on same device logs RESTORE_ALREADY_ACTIVE without suspending`() = runTest {
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "device_same_1")
+        val expiresAt = clock.wallClock() + 30L * 86_400_000L
+        val repo = SubscriptionRepository(db, apiServiceOverride = stubApi("CODE-SAME", expiresAt), timeProvider = clock)
+        val activation = repo.activateSubscriptionCode(context, "CODE-SAME", "same@mail.com", requireAccountBinding = true) as ActivationResult.Success
+
+        val res = repo.restoreAccountBySecret(context, activation.generatedRecoverySecret!!)
+        assertTrue(res is RestoreAccountResult.AlreadyActive)
+        val already = res as RestoreAccountResult.AlreadyActive
+        assertFalse(already.isSuspended)
+        assertTrue(already.message.contains("حسابك سليم"))
+
+        assertEquals(1, db.subscriptionAuditLogDao().countByEventType("same@mail.com", "RESTORE_ALREADY_ACTIVE"))
+        assertTrue(repo.isSubscriptionActive(UserIdentityManager.getStableUserId(context), context, clock.wallClock()))
+    }
+
+    @Test
+    fun `restore on new device suspends old device prepares WhatsApp payload and admin reactivation restores only new device`() = runTest {
+        // Device D1 activates
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_device_d1")
+        val d1Id = UserIdentityManager.getStableUserId(context)
+        val expiresAt = clock.wallClock() + 10L * 86_400_000L
+        val repo = SubscriptionRepository(db, apiServiceOverride = stubApi("TRANSFER-1", expiresAt), timeProvider = clock)
+        val activation = repo.activateSubscriptionCode(context, "TRANSFER-1", "967774440982", requireAccountBinding = true) as ActivationResult.Success
+        val secret = activation.generatedRecoverySecret!!
+        assertEquals(SubscriptionConstants.ACCOUNT_TYPE_PHONE, activation.accountType)
+
+        // Device D2 performs restore 5 minutes later
+        clock.advanceBy(300_000L)
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_device_d2")
+        val d2Id = UserIdentityManager.getStableUserId(context)
+        assertNotEquals(d1Id, d2Id)
+
+        val restore = repo.restoreAccountBySecret(context, secret.lowercase())
+        assertTrue(restore is RestoreAccountResult.SuspendedPendingVerification)
+        val pending = restore as RestoreAccountResult.SuspendedPendingVerification
+        assertEquals(d1Id, pending.oldUserId)
+        assertEquals(d2Id, pending.newUserId)
+        assertEquals(1, pending.restoreCount)
+        assertTrue(pending.whatsappMessage.contains(d1Id))
+        assertTrue(pending.whatsappMessage.contains(d2Id))
+        assertTrue(pending.whatsappMessage.contains("الوقت المتبقي"))
+
+        val profileAfterRestore = db.userDeviceProfileDao().findByAccountId(activation.accountId!!)!!
+        assertEquals(d2Id, profileAfterRestore.currentUserId)
+        assertEquals(SubscriptionConstants.ACCOUNT_STATUS_SUSPENDED, profileAfterRestore.accountStatus)
+        assertEquals(1, profileAfterRestore.restoreCount)
+        assertNotNull(profileAfterRestore.lastRestoredAt)
+        assertNotNull(profileAfterRestore.suspendedAt)
+        assertNotNull(profileAfterRestore.restoreRequestedAt)
+        assertEquals(1, db.subscriptionAuditLogDao().countByEventType(activation.accountId!!, "RESTORE_SUCCESS"))
+        assertEquals(1, db.subscriptionAuditLogDao().countByEventType(activation.accountId!!, "ACCOUNT_SUSPENDED"))
+
+        // While suspended, BOTH D2 and D1 are blocked everywhere (including save & quick check & free tier bypass)
+        assertFalse(repo.isSubscriptionActive(d2Id, context, clock.wallClock()))
+        assertFalse(repo.isSubscriptionActive(d1Id, context, clock.wallClock()))
+        assertFalse(repo.checkLocalAccessQuick(context).isAllowed)
+        assertFalse(repo.canSaveNewContact(context))
+        assertFalse(repo.verifyCurrentSession(context).isAllowed)
+
+        // Admin reactivates account
+        clock.advanceBy(60_000L)
+        val reactivate = repo.reactivateAccount(context, activation.accountId, reactivatedBy = "ADMIN")
+        assertTrue(reactivate is ReactivationResult.Success)
+        val reactivatedProf = (reactivate as ReactivationResult.Success).profile
+        assertEquals(SubscriptionConstants.ACCOUNT_STATUS_ACTIVE, reactivatedProf.accountStatus)
+        assertNull(reactivatedProf.suspendedAt)
+        assertEquals(1, db.subscriptionAuditLogDao().countByEventType(activation.accountId!!, "ACCOUNT_REACTIVATED"))
+
+        // D2 regains active access; D1 stays permanently locked out!
+        assertTrue(repo.isSubscriptionActive(d2Id, context, clock.wallClock()))
+        assertTrue(repo.canSaveNewContact(context))
+        assertFalse(repo.isSubscriptionActive(d1Id, context, clock.wallClock()))
+    }
+
+    @Test
+    fun `clock tampering of -10 minutes blocks access and logs CLOCK_TAMPERING`() = runTest {
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_clock_test")
+        val userId = UserIdentityManager.getStableUserId(context)
+        val expiresAt = clock.wallClock() + 30L * 86_400_000L
+        val repo = SubscriptionRepository(db, apiServiceOverride = stubApi("CLOCK-1", expiresAt), timeProvider = clock)
+        repo.activateSubscriptionCode(context, "CLOCK-1", "clock@mail.com", requireAccountBinding = true)
+
+        assertTrue(repo.isSubscriptionActive(userId, context, clock.wallClock()))
+
+        // Roll system wall clock backwards by 10 minutes while elapsedRealtime barely moved
+        clock.setWallClock(clock.wallClock() - 10 * 60_000L)
+        assertFalse(repo.isSubscriptionActive(userId, context, clock.wallClock()))
+        assertFalse(repo.checkLocalAccessQuick(context).isAllowed)
+        assertFalse(repo.canSaveNewContact(context))
+        assertEquals(1, db.subscriptionAuditLogDao().countByEventType("clock@mail.com", "CLOCK_TAMPERING"))
+    }
+
+    @Test
+    fun `subscription expiry marks expired and logs SUBSCRIPTION_EXPIRED strictly once`() = runTest {
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_expiry_once")
+        val userId = UserIdentityManager.getStableUserId(context)
+        val expiresAt = clock.wallClock() + 3_600_000L // +1 hour
+        val repo = SubscriptionRepository(db, apiServiceOverride = stubApi("EXP-ONCE", expiresAt), timeProvider = clock)
+        repo.activateSubscriptionCode(context, "EXP-ONCE", "expire@mail.com", requireAccountBinding = true)
+
+        assertTrue(repo.isSubscriptionActive(userId, context, clock.wallClock()))
+
+        // Advance clock past expiration and check repeatedly
+        clock.setWallClock(expiresAt + 5_000L)
+        assertFalse(repo.isSubscriptionActive(userId, context, clock.wallClock()))
+        assertFalse(repo.isSubscriptionActive(userId, context, clock.wallClock() + 10_000L))
+        // Subscription activeInfo is cleared cleanly; once free quota is exhausted, quick check blocks access
+        assertNull(repo.checkLocalAccessQuick(context).activeInfo)
+        db.settingDao().insertSetting(
+            gamalsolutions.gamalprojects.autosavecontactscrm.database.SettingEntity(
+                "free_tier_exhausted",
+                "1"
+            )
+        )
+        assertFalse(repo.checkLocalAccessQuick(context).isAllowed)
+
+        val profile = db.userDeviceProfileDao().findByAccountId("expire@mail.com")!!
+        assertEquals(SubscriptionConstants.ACCOUNT_STATUS_EXPIRED, profile.accountStatus)
+        assertEquals(1, db.subscriptionAuditLogDao().countByEventType("expire@mail.com", "SUBSCRIPTION_EXPIRED"))
+    }
+
+    @Test
+    fun `direct migration v4 to v5 preserves data backfills existing subscribers and supports backup helper`() = runTest {
+        val dbName = "migration_v4_to_v5_test.db"
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+        if (dbFile.exists()) dbFile.delete()
+
+        val sqlite = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            sqlite.execSQL(
+                "CREATE TABLE `contacts_table` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `phone` TEXT NOT NULL, `originalPhone` TEXT NOT NULL, `source` TEXT NOT NULL, `timestamp` INTEGER NOT NULL, `lastActivity` INTEGER NOT NULL, `interactionCount` INTEGER NOT NULL, `isSyncedToPhone` INTEGER NOT NULL)"
+            )
+            sqlite.execSQL("CREATE UNIQUE INDEX `index_contacts_table_phone` ON `contacts_table` (`phone`)")
+            sqlite.execSQL(
+                "CREATE TABLE `logs_table` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `phone` TEXT NOT NULL, `source` TEXT NOT NULL, `status` TEXT NOT NULL, `timestamp` INTEGER NOT NULL, `details` TEXT NOT NULL)"
+            )
+            sqlite.execSQL(
+                "CREATE TABLE `events_table` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `phone` TEXT NOT NULL, `type` TEXT NOT NULL, `timestamp` INTEGER NOT NULL, `content` TEXT NOT NULL)"
+            )
+            sqlite.execSQL("CREATE TABLE `settings_table` (`key` TEXT NOT NULL, `value` TEXT NOT NULL, PRIMARY KEY(`key`))")
+            sqlite.execSQL(
+                """
+                CREATE TABLE `subscription_codes_table` (
+                    `code` TEXT NOT NULL, `label` TEXT NOT NULL, `durationMinutes` INTEGER NOT NULL,
+                    `isLifetime` INTEGER NOT NULL, `isSubscribed` INTEGER NOT NULL, `isActive` INTEGER NOT NULL,
+                    `isTrial` INTEGER NOT NULL, `maxContacts` INTEGER, `usedContacts` INTEGER NOT NULL,
+                    `enforceIpLock` INTEGER NOT NULL, `preventDuplicatePerDevice` INTEGER NOT NULL,
+                    `boundUserId` TEXT, `boundAndroidId` TEXT, `boundIpAddress` TEXT, `boundDeviceModel` TEXT,
+                    `activatedAt` INTEGER, `expiresAt` INTEGER, `createdAt` INTEGER NOT NULL, `sourceType` TEXT NOT NULL,
+                    PRIMARY KEY(`code`)
+                )
+                """.trimIndent()
+            )
+            sqlite.execSQL(
+                """
+                CREATE TABLE `user_device_profiles_table` (
+                    `userId` TEXT NOT NULL, `androidId` TEXT NOT NULL, `installUuid` TEXT NOT NULL,
+                    `deviceModel` TEXT NOT NULL, `osVersion` TEXT NOT NULL,
+                    `activeCode` TEXT, `redeemedCodesHistory` TEXT NOT NULL,
+                    `firstSeenAt` INTEGER NOT NULL, `lastSeenAt` INTEGER NOT NULL,
+                    PRIMARY KEY(`userId`)
+                )
+                """.trimIndent()
+            )
+            sqlite.execSQL(
+                """
+                CREATE TABLE `subscription_audit_logs_table` (
+                    `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `codeEntered` TEXT NOT NULL,
+                    `userId` TEXT NOT NULL, `ipAddress` TEXT NOT NULL, `deviceModel` TEXT NOT NULL,
+                    `status` TEXT NOT NULL, `message` TEXT NOT NULL, `timestamp` INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+            sqlite.execSQL(
+                """
+                CREATE TABLE `user_network_events` (
+                    `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `userId` TEXT NOT NULL,
+                    `publicIp` TEXT NOT NULL, `localIp` TEXT NOT NULL, `locationInfo` TEXT NOT NULL,
+                    `networkType` TEXT NOT NULL, `recordedAt` INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+            sqlite.execSQL("CREATE INDEX `index_user_network_events_userId` ON `user_network_events` (`userId`)")
+            sqlite.execSQL("CREATE INDEX `index_user_network_events_userId_recordedAt` ON `user_network_events` (`userId`, `recordedAt`)")
+            sqlite.execSQL(
+                "INSERT INTO `subscription_codes_table` VALUES ('LEGACY-5M', 'باقة 5 أشهر', 216000, 0, 1, 1, 0, 500, 7, 0, 1, 'USR-OLD1', 'aid-old1', '1.2.3.4', 'Galaxy A55', 1700000000000, 1900000000000, 1700000000000, 'SERVER_API')"
+            )
+            sqlite.execSQL(
+                "INSERT INTO `user_device_profiles_table` VALUES ('USR-OLD1', 'aid-old1', 'uuid-old1', 'Galaxy A55', 'Android 14', 'LEGACY-5M', 'LEGACY-5M', 1700000000000, 1700500000000)"
+            )
+            sqlite.version = 4
+        } finally {
+            sqlite.close()
+        }
+
+        val backup = DatabaseBackupHelper.backupDatabaseFiles(context, tag = "test_pre_upgrade", dbName = dbName)
+        assertTrue(backup.copiedFiles.any { it.name.contains(dbName) })
+
+        val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
+            .addMigrations(AppDatabase.MIGRATION_4_5)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val profile = migratedDb.userDeviceProfileDao().getProfile("USR-OLD1")!!
+            assertEquals("USR-OLD1", profile.currentUserId)
+            assertEquals("USR-OLD1", profile.accountId)
+            assertEquals("pending", profile.accountType)
+            assertEquals("active", profile.accountStatus)
+            assertEquals(1700000000000L, profile.subscriptionStartedAt)
+            assertEquals(1900000000000L, profile.subscriptionExpiresAt)
+            assertEquals("USR-OLD1", migratedDb.subscriptionCodeDao().getCode("LEGACY-5M")!!.boundAccountId)
+
+            // Phase 9: Upgraded pending user binds email and receives recovery secret + ACCOUNT_CREATED event
+            Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "aid-old1")
+            val repo = SubscriptionRepository(migratedDb, timeProvider = clock)
+            // Bind via explicit profile match for the upgraded user
+            val migratedId = profile.userId
+            val legacySnapshot = UserIdentityManager.getCachedSnapshot(context).copy(userId = migratedId, androidId = "aid-old1")
+            UserIdentityManager.upsertIdentityProfileOnly(migratedDb, legacySnapshot)
+
+            // Ensure completing migration for current user works cleanly
+            Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "aid_upgrade_live")
+            val liveUid = UserIdentityManager.getStableUserId(context)
+            migratedDb.userDeviceProfileDao().upsertProfile(
+                profile.copy(userId = liveUid, currentUserId = liveUid, accountId = liveUid)
+            )
+            val migrationResult = repo.completeExistingUserMigration(context, "upgraded@example.com")
+            assertTrue(migrationResult is MigrationBindingResult.Success)
+            val bound = migrationResult as MigrationBindingResult.Success
+            assertEquals("upgraded@example.com", bound.accountId)
+            assertEquals(SubscriptionConstants.ACCOUNT_TYPE_EMAIL, bound.accountType)
+            assertTrue(bound.generatedRecoverySecret.startsWith("RCV-"))
+
+            val logs = migratedDb.subscriptionAuditLogDao().getHistoryForAccountSync("upgraded@example.com", 20)
+            assertTrue(logs.any { it.eventType == "ACCOUNT_CREATED" })
+        } finally {
+            migratedDb.close()
+            dbFile.delete()
+            backup.copiedFiles.forEach { it.delete() }
+        }
+    }
+
+    @Test
+    fun `NETWORK_CHANGED audit logging is rate-limited to max once per hour`() = runTest {
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_net_ratelimit")
+        val uid = UserIdentityManager.getStableUserId(context)
+        val t0 = clock.wallClock()
+        val snap1 = UserNetworkSnapshot(uid, "hw_net_ratelimit", "u1", "10.0.0.1", "192.168.1.2", "Sanaa", "Pixel", "15", "Wi-Fi", t0)
+        UserIdentityManager.upsertIdentityProfileOnly(db, snap1)
+        assertTrue(UserIdentityManager.recordNetworkEventIfChanged(context, db, snap1, t0))
+
+        // First network change -> inserts 1 NETWORK_CHANGED audit log
+        val snap2 = snap1.copy(publicIp = "10.0.0.2", networkType = "بيانات الهاتف", capturedAt = t0 + 120_000L)
+        assertTrue(UserIdentityManager.recordNetworkEventIfChanged(context, db, snap2, snap2.capturedAt))
+        assertEquals(1, db.subscriptionAuditLogDao().countByEventType(uid, "NETWORK_CHANGED"))
+
+        // Second change 10 minutes later (< 1 hour) -> event inserted in user_network_events, audit log rate-limited!
+        val snap3 = snap2.copy(publicIp = "10.0.0.3", networkType = "VPN", capturedAt = t0 + 600_000L)
+        assertTrue(UserIdentityManager.recordNetworkEventIfChanged(context, db, snap3, snap3.capturedAt))
+        assertEquals(1, db.subscriptionAuditLogDao().countByEventType(uid, "NETWORK_CHANGED"))
+
+        // Third change > 1 hour later -> second NETWORK_CHANGED audit log allowed
+        val snap4 = snap3.copy(publicIp = "10.0.0.4", networkType = "Wi-Fi", capturedAt = t0 + 4_000_000L)
+        assertTrue(UserIdentityManager.recordNetworkEventIfChanged(context, db, snap4, snap4.capturedAt))
+        assertEquals(2, db.subscriptionAuditLogDao().countByEventType(uid, "NETWORK_CHANGED"))
+    }
+
+    private fun stubApi(code: String, expiresAt: Long): SubscriptionApiService = object : SubscriptionApiService {
+        override suspend fun connectAndSyncUser(
+            authorization: String?,
+            apiKey: String?,
+            request: SubscriptionConnectRequest
+        ): Response<SubscriptionApiResponse> = Response.success(
+            SubscriptionApiResponse(valid = true, isSubscribed = true, isActive = true)
+        )
+
+        override suspend fun activateCode(
+            authorization: String?,
+            apiKey: String?,
+            request: SubscriptionActivateRequest
+        ): Response<SubscriptionApiResponse> = Response.success(
+            SubscriptionApiResponse(
+                valid = true,
+                isSubscribed = true,
+                isActive = true,
+                code = code,
+                planLabel = "باقة 5 أشهر",
+                durationMonths = 5,
+                maxContacts = 500,
+                usedContacts = 0,
+                expiresAt = expiresAt,
+                boundUserId = request.userId,
+                boundIp = request.publicIp,
+                enforceIpLock = false,
+                preventDuplicatePerDevice = true
+            )
+        )
+
+        override suspend fun verifySession(
+            authorization: String?,
+            apiKey: String?,
+            request: SubscriptionVerifyRequest
+        ): Response<SubscriptionApiResponse> = Response.success(
+            SubscriptionApiResponse(
+                valid = true,
+                isSubscribed = true,
+                isActive = true,
+                code = request.code,
+                planLabel = "باقة 5 أشهر",
+                durationMonths = 5,
+                maxContacts = 500,
+                usedContacts = request.usedQuotaCount,
+                expiresAt = expiresAt,
+                boundUserId = request.userId,
+                boundIp = request.publicIp,
+                enforceIpLock = false,
+                preventDuplicatePerDevice = true
+            )
+        )
+
+        override suspend fun reportUsage(
+            authorization: String?,
+            apiKey: String?,
+            request: SubscriptionUsageRequest
+        ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+        override suspend fun submitReviewRequest(
+            authorization: String?,
+            apiKey: String?,
+            request: SubscriptionReviewRequest
+        ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+        override suspend fun syncClients(
+            authorization: String?,
+            apiKey: String?,
+            request: ClientSyncBatchRequest
+        ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+    }
+}

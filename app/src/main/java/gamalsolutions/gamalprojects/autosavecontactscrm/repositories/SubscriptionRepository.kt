@@ -7,6 +7,11 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.database.Contact
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.SettingEntity
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.SubscriptionAuditLogEntity
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.SubscriptionCodeEntity
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.UserDeviceProfileEntity
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ClockTamperingGuard
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SystemTimeProvider
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.TimeProvider
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserIdentityManager
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserNetworkSnapshot
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.ClientSyncBatchRequest
@@ -43,7 +48,10 @@ sealed class ActivationResult {
     data class Success(
         val info: ActiveSubscriptionInfo,
         val snapshot: UserNetworkSnapshot,
-        val message: String
+        val message: String,
+        val generatedRecoverySecret: String? = null,
+        val accountId: String? = null,
+        val accountType: String? = null
     ) : ActivationResult()
 
     data class Failure(
@@ -55,6 +63,47 @@ sealed class ActivationResult {
 sealed class ReviewRequestResult {
     data class Success(val message: String, val requestId: String? = null) : ReviewRequestResult()
     data class Failure(val reason: String, val isConnectionError: Boolean = false) : ReviewRequestResult()
+}
+
+sealed class RestoreAccountResult {
+    data class SuspendedPendingVerification(
+        val accountId: String,
+        val accountType: String,
+        val oldUserId: String,
+        val newUserId: String,
+        val deviceModel: String,
+        val remainingMinutes: Long,
+        val requestedAt: Long,
+        val whatsappMessage: String,
+        val restoreCount: Int
+    ) : RestoreAccountResult()
+
+    data class AlreadyActive(
+        val message: String,
+        val isSuspended: Boolean = false,
+        val whatsappMessage: String? = null
+    ) : RestoreAccountResult()
+
+    data class Failed(val reason: String) : RestoreAccountResult()
+}
+
+sealed class ReactivationResult {
+    data class Success(
+        val profile: UserDeviceProfileEntity,
+        val message: String
+    ) : ReactivationResult()
+
+    data class Failed(val reason: String) : ReactivationResult()
+}
+
+sealed class MigrationBindingResult {
+    data class Success(
+        val accountId: String,
+        val accountType: String,
+        val generatedRecoverySecret: String
+    ) : MigrationBindingResult()
+
+    data class Failed(val reason: String) : MigrationBindingResult()
 }
 
 enum class SubscriptionPlanTier(
@@ -83,7 +132,11 @@ data class ActiveSubscriptionInfo(
     val expiresAt: Long?,
     val boundUserId: String,
     val boundIpAddress: String,
-    val deviceModel: String
+    val deviceModel: String,
+    val accountId: String? = null,
+    val accountType: String = SubscriptionConstants.ACCOUNT_TYPE_PENDING,
+    val accountStatus: String = SubscriptionConstants.ACCOUNT_STATUS_ACTIVE,
+    val restoreCount: Int = 0
 ) {
     fun isExpired(now: Long = System.currentTimeMillis()): Boolean {
         val exp = expiresAt ?: return true
@@ -143,7 +196,8 @@ sealed class CodeBindingDecision {
 
 class SubscriptionRepository(
     private val db: AppDatabase,
-    private val apiServiceOverride: SubscriptionApiService? = null
+    private val apiServiceOverride: SubscriptionApiService? = null,
+    private val timeProvider: TimeProvider = SystemTimeProvider
 ) {
 
     companion object {
@@ -161,8 +215,8 @@ class SubscriptionRepository(
         private const val KEY_PENDING_TELEMETRY_SYNC = "pending_telemetry_sync"
 
         const val FREE_CONTACTS_LIMIT = 100
-        const val ADMIN_PHONE_DISPLAY = "+967774440982"
-        const val ADMIN_PHONE_DIGITS = "967774440982"
+        const val ADMIN_PHONE_DISPLAY = SubscriptionConstants.SUPPORT_WHATSAPP_DISPLAY
+        const val ADMIN_PHONE_DIGITS = SubscriptionConstants.SUPPORT_WHATSAPP_PHONE
 
         const val AUDIT_STATUS_REJECTED_BOUND_OTHER_USER = "REJECTED_BOUND_OTHER_USER"
         const val AUDIT_STATUS_REJECTED_DUPLICATE_DEVICE = "REJECTED_DUPLICATE_DEVICE"
@@ -176,12 +230,19 @@ class SubscriptionRepository(
             "يرجى التواصل مع الإدارة لمراجعة الأمر وتفعيل الاشتراك على الرقم $ADMIN_PHONE_DISPLAY"
         const val MSG_CODE_BOUND_OTHER_DEVICE =
             "هذا الكود مستخدم مسبقاً على جهاز آخر ولا يمكن استخدامه على هذا الجهاز."
+        const val MSG_ACCOUNT_SUSPENDED =
+            "حسابك موقوف مؤقتاً بانتظار تأكيد الاستعادة من الإدارة عبر واتساب على الرقم $ADMIN_PHONE_DISPLAY"
+        const val MSG_CLOCK_TAMPERED =
+            "تم رصد تعديل غير طبيعي في ساعة الجهاز. يرجى ضبط التاريخ والوقت تلقائياً للمتابعة."
     }
 
     private val codeDao = db.subscriptionCodeDao()
     private val auditLogDao = db.subscriptionAuditLogDao()
     private val settingDao = db.settingDao()
     private val contactDao = db.contactDao()
+    private val profileDao = db.userDeviceProfileDao()
+    private val recordManager = SubscriptionRecordManager(db, timeProvider)
+    private val clockGuard = ClockTamperingGuard(timeProvider)
 
     fun isDatabaseConfigured(): Boolean = resolveApiService() != null
 
@@ -204,12 +265,28 @@ class SubscriptionRepository(
                 combine(
                     codeDao.observeCode(activeCode),
                     contactDao.getContactsCount(),
-                    settingDao.getSettingFlow(KEY_SUB_DELETED)
-                ) { entity, dbCount, subDeletedSetting ->
-                    val now = System.currentTimeMillis()
-                    if (entity == null || !entity.isSubscribed || !entity.isActive) {
+                    settingDao.getSettingFlow(KEY_SUB_DELETED),
+                    profileDao.getAllProfiles()
+                ) { entity, dbCount, subDeletedSetting, profiles ->
+                    val now = timeProvider.wallClock()
+                    val matchedProfile = entity?.boundAccountId?.let { acct ->
+                        profiles.firstOrNull { it.accountId == acct }
+                    } ?: entity?.boundUserId?.let { uid ->
+                        profiles.firstOrNull { it.currentUserId == uid || it.userId == uid }
+                    }
+                    val isSuspended = matchedProfile?.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_SUSPENDED
+                    val isExpiredStatus = matchedProfile?.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_EXPIRED
+                    val isClockTampered = matchedProfile != null &&
+                        now < (matchedProfile.lastSeenAt - SubscriptionConstants.CLOCK_TAMPER_TOLERANCE_MS)
+                    val transferredAway = entity?.boundUserId != null &&
+                        matchedProfile != null &&
+                        matchedProfile.currentUserId.isNotBlank() &&
+                        matchedProfile.currentUserId != entity.boundUserId
+                    val effectiveExpiresAt = matchedProfile?.subscriptionExpiresAt ?: entity?.expiresAt
+
+                    if (entity == null || !entity.isSubscribed || !entity.isActive || isSuspended || isExpiredStatus || isClockTampered || transferredAway) {
                         null
-                    } else if (entity.expiresAt == null || now >= entity.expiresAt) {
+                    } else if (effectiveExpiresAt == null || now >= effectiveExpiresAt) {
                         null
                     } else if (entity.maxContacts != null && entity.maxContacts > 0 && entity.usedContacts >= entity.maxContacts) {
                         null
@@ -217,7 +294,8 @@ class SubscriptionRepository(
                         val storedSubDeleted = subDeletedSetting?.value?.toIntOrNull() ?: 0
                         entity.toActiveInfo(
                             currentlySaved = dbCount,
-                            storedSubDeleted = storedSubDeleted
+                            storedSubDeleted = storedSubDeleted,
+                            profile = matchedProfile
                         )
                     }
                 }
@@ -402,7 +480,175 @@ class SubscriptionRepository(
     }
 
     suspend fun captureIdentity(context: Context): UserNetworkSnapshot = withContext(Dispatchers.IO) {
-        UserIdentityManager.fetchPublicNetworkInfo(context, db)
+        UserIdentityManager.fetchPublicNetworkInfo(context, db, nowMillis = timeProvider.wallClock())
+    }
+
+    /**
+     * Unified single source of truth for subscription entitlement:
+     * `accountStatus == "active" && subscriptionExpiresAt > now` (with clock-tampering,
+     * device ownership transfer, and code validity checks).
+     * Automatically logs `SUBSCRIPTION_EXPIRED` once upon expiration and updates `accountStatus = "expired"`.
+     */
+    suspend fun isSubscriptionActive(
+        currentUserId: String,
+        context: Context? = null,
+        nowMillis: Long = timeProvider.wallClock()
+    ): Boolean = withContext(Dispatchers.IO) {
+        val ownedProfile = profileDao.findByCurrentUserId(currentUserId)
+        val legacyProfile = profileDao.getProfile(currentUserId)
+
+        // If this original userId's account was restored/transferred to a different currentUserId, deny access
+        if (ownedProfile == null && legacyProfile != null &&
+            legacyProfile.currentUserId.isNotBlank() &&
+            legacyProfile.currentUserId != currentUserId
+        ) {
+            return@withContext false
+        }
+
+        val profile = ownedProfile ?: legacyProfile
+        val eval = context?.let { clockGuard.evaluate(it, profile?.lastSeenAt) }
+        val backwardJump = profile != null &&
+            nowMillis < (profile.lastSeenAt - SubscriptionConstants.CLOCK_TAMPER_TOLERANCE_MS)
+        if ((eval?.isClockTampered == true) || backwardJump) {
+            recordManager.recordClockTamperingIfNeeded(
+                accountId = profile?.accountId ?: currentUserId,
+                userId = currentUserId,
+                code = profile?.activeCode.orEmpty(),
+                ipAddress = "",
+                deviceModel = profile?.deviceModel.orEmpty(),
+                expectedMinMillis = maxOf(eval?.expectedMinWallClockMillis ?: 0L, profile?.lastSeenAt ?: 0L),
+                observedMillis = nowMillis
+            )
+            return@withContext false
+        }
+
+        val activeCodeKey = profile?.activeCode?.takeIf { it.isNotBlank() }
+            ?: settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
+        val cachedCode = activeCodeKey?.takeIf { it.isNotBlank() }?.let { codeDao.getCode(it) }
+
+        if (profile != null) {
+            if (profile.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_SUSPENDED) {
+                return@withContext false
+            }
+            if (profile.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_EXPIRED) {
+                return@withContext false
+            }
+            if (profile.accountStatus != SubscriptionConstants.ACCOUNT_STATUS_ACTIVE) {
+                return@withContext false
+            }
+        }
+
+        val effectiveExpiresAt = profile?.subscriptionExpiresAt ?: cachedCode?.expiresAt
+        if (effectiveExpiresAt == null) {
+            return@withContext false
+        }
+        if (nowMillis >= effectiveExpiresAt) {
+            handleExpirationOnce(
+                profile = profile,
+                codeEntity = cachedCode,
+                userId = currentUserId,
+                ipAddress = "",
+                deviceModel = profile?.deviceModel.orEmpty(),
+                expiredAt = effectiveExpiresAt,
+                nowMillis = nowMillis
+            )
+            return@withContext false
+        }
+
+        if (cachedCode != null) {
+            if (!cachedCode.isSubscribed || !cachedCode.isActive) return@withContext false
+            if (cachedCode.maxContacts != null && cachedCode.maxContacts > 0 && cachedCode.usedContacts >= cachedCode.maxContacts) {
+                return@withContext false
+            }
+            val codeBoundUid = cachedCode.boundUserId?.trim()?.takeIf { it.isNotBlank() }
+            if (codeBoundUid != null && codeBoundUid != currentUserId) {
+                return@withContext false
+            }
+            return@withContext true
+        }
+
+        profile?.activeCode?.isNotBlank() == true && profile.subscriptionExpiresAt != null && nowMillis < profile.subscriptionExpiresAt
+    }
+
+    private suspend fun handleExpirationOnce(
+        profile: UserDeviceProfileEntity?,
+        codeEntity: SubscriptionCodeEntity?,
+        userId: String,
+        ipAddress: String,
+        deviceModel: String,
+        expiredAt: Long,
+        nowMillis: Long
+    ) {
+        settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, ""))
+        val resolvedAccountId = profile?.accountId ?: codeEntity?.boundAccountId ?: userId
+        val resolvedCode = profile?.activeCode ?: codeEntity?.code.orEmpty()
+        val alreadyExpiredStatus = profile?.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_EXPIRED
+        if (!alreadyExpiredStatus && (profile != null || codeEntity != null)) {
+            val latestExpired = auditLogDao.getLatestByEventType(resolvedAccountId, SubscriptionEvent.SubscriptionExpired.TYPE)
+            val latestActivation = auditLogDao.getLatestByEventType(resolvedAccountId, SubscriptionEvent.CodeActivated.TYPE)
+            val shouldInsertEvent = latestExpired == null ||
+                (latestActivation != null && latestActivation.timestamp > latestExpired.timestamp)
+            if (shouldInsertEvent) {
+                recordManager.recordEvent(
+                    event = SubscriptionEvent.SubscriptionExpired(
+                        accountId = resolvedAccountId,
+                        userId = userId,
+                        code = resolvedCode,
+                        ipAddress = ipAddress,
+                        deviceModel = deviceModel,
+                        expiredAt = expiredAt
+                    ),
+                    nowMillis = nowMillis,
+                    targetProfileUserId = profile?.userId
+                ) { existing ->
+                    existing.copy(
+                        accountStatus = SubscriptionConstants.ACCOUNT_STATUS_EXPIRED,
+                        activeCode = null,
+                        remainingMinutes = 0L
+                    )
+                }
+            } else if (profile != null) {
+                profileDao.upsertProfile(
+                    profile.copy(
+                        accountStatus = SubscriptionConstants.ACCOUNT_STATUS_EXPIRED,
+                        activeCode = null,
+                        remainingMinutes = 0L
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun checkHardBlockReason(
+        context: Context?,
+        snapshot: UserNetworkSnapshot,
+        nowMillis: Long
+    ): String? {
+        val profile = profileDao.findByCurrentUserId(snapshot.userId)
+            ?: profileDao.getProfile(snapshot.userId)?.takeIf {
+                it.currentUserId.isBlank() || it.currentUserId == snapshot.userId
+            }
+
+        if (profile?.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_SUSPENDED) {
+            return MSG_ACCOUNT_SUSPENDED
+        }
+
+        val eval = context?.let { clockGuard.evaluate(it, profile?.lastSeenAt) }
+        val backwardJump = profile != null &&
+            nowMillis < (profile.lastSeenAt - SubscriptionConstants.CLOCK_TAMPER_TOLERANCE_MS)
+        if ((eval?.isClockTampered == true) || backwardJump) {
+            recordManager.recordClockTamperingIfNeeded(
+                accountId = profile?.accountId ?: snapshot.userId,
+                userId = snapshot.userId,
+                code = profile?.activeCode.orEmpty(),
+                ipAddress = snapshot.publicIp,
+                deviceModel = snapshot.deviceModel,
+                expectedMinMillis = maxOf(eval?.expectedMinWallClockMillis ?: 0L, profile?.lastSeenAt ?: 0L),
+                observedMillis = nowMillis
+            )
+            return MSG_CLOCK_TAMPERED
+        }
+        return null
     }
 
     /**
@@ -410,15 +656,39 @@ class SubscriptionRepository(
      * never hangs when offline or when the remote server is waking up from cold start.
      */
     suspend fun checkLocalAccessQuick(context: Context): LocalAccessDecision = withContext(Dispatchers.IO) {
-        val snapshot = UserIdentityManager.getCachedSnapshot(context)
+        val now = timeProvider.wallClock()
+        val snapshot = UserIdentityManager.getCachedSnapshot(context, nowMillis = now)
         val freeState = getFreeAccessStateSync()
-        val activeCodeKey = settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
-        val now = System.currentTimeMillis()
+
+        val hardBlock = checkHardBlockReason(context, snapshot, now)
+        if (hardBlock != null) {
+            settingDao.insertSetting(SettingEntity(KEY_SUBSCRIPTION_LOCKED, "1"))
+            settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, hardBlock))
+            return@withContext LocalAccessDecision(null, freeState, isAllowed = false, errorMessage = hardBlock)
+        }
+
+        val profile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
+        val activeCodeKey = profile?.takeIf {
+            it.currentUserId.isBlank() || it.currentUserId == snapshot.userId
+        }?.activeCode?.takeIf { it.isNotBlank() }
+            ?: settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
 
         val cached = activeCodeKey?.takeIf { it.isNotBlank() }?.let { codeDao.getCode(it) }
         if (cached != null) {
-            if (cached.expiresAt == null || now >= cached.expiresAt) {
-                settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, ""))
+            val effectiveExpires = profile?.takeIf {
+                it.currentUserId.isBlank() || it.currentUserId == snapshot.userId
+            }?.subscriptionExpiresAt ?: cached.expiresAt
+
+            if (effectiveExpires == null || now >= effectiveExpires) {
+                handleExpirationOnce(
+                    profile = profile?.takeIf { it.currentUserId.isBlank() || it.currentUserId == snapshot.userId },
+                    codeEntity = cached,
+                    userId = snapshot.userId,
+                    ipAddress = snapshot.publicIp,
+                    deviceModel = snapshot.deviceModel,
+                    expiredAt = effectiveExpires ?: now,
+                    nowMillis = now
+                )
                 if (!freeState.isExhausted) {
                     settingDao.insertSetting(SettingEntity(KEY_SUBSCRIPTION_LOCKED, "0"))
                     settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, ""))
@@ -444,14 +714,16 @@ class SubscriptionRepository(
             if (cached.isActive && cached.isSubscribed) {
                 when (val binding = evaluateCodeBinding(cached, snapshot, recordAuditLog = true, deduplicateRepeatedWarning = true)) {
                     is CodeBindingDecision.Allowed -> {
-                        val subDeleted = settingDao.getSetting(KEY_SUB_DELETED)?.value?.toIntOrNull() ?: 0
-                        val dbCount = contactDao.getContactsCountSync()
-                        return@withContext LocalAccessDecision(
-                            activeInfo = cached.toActiveInfo(snapshot, currentlySaved = dbCount, storedSubDeleted = subDeleted),
-                            freeAccessState = freeState,
-                            isAllowed = true,
-                            errorMessage = null
-                        )
+                        if (isSubscriptionActive(snapshot.userId, context, now)) {
+                            val subDeleted = settingDao.getSetting(KEY_SUB_DELETED)?.value?.toIntOrNull() ?: 0
+                            val dbCount = contactDao.getContactsCountSync()
+                            return@withContext LocalAccessDecision(
+                                activeInfo = cached.toActiveInfo(snapshot, currentlySaved = dbCount, storedSubDeleted = subDeleted, profile = profile),
+                                freeAccessState = freeState,
+                                isAllowed = true,
+                                errorMessage = null
+                            )
+                        }
                     }
                     is CodeBindingDecision.Rejected -> {
                         settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, ""))
@@ -466,7 +738,7 @@ class SubscriptionRepository(
             }
         }
 
-        // As long as Free Plan (< 100 contacts) is still active, never lock out or surface expired-code messages
+        // As long as Free Plan (< 100 contacts) is still active (and not suspended/tampered), never lock out
         if (!freeState.isExhausted) {
             if (settingDao.getSetting(KEY_SUBSCRIPTION_LOCKED)?.value == "1") {
                 settingDao.insertSetting(SettingEntity(KEY_SUBSCRIPTION_LOCKED, "0"))
@@ -496,28 +768,110 @@ class SubscriptionRepository(
      * Connects to the remote Server API (via DATABASE_URL) using the immutable device ID:
      * 1. Captures stable device identity & debounced network event.
      * 2. Sends device check/registration + free-plan or subscription telemetry immediately.
-     * 3. Validates active subscription strictly via boundUserId/androidId (never IP).
+     * 3. Validates active subscription strictly via boundUserId/androidId (never IP) & unified status.
      * 4. Replays pending client updates/deletions whenever the server responds 2xx.
      */
     suspend fun verifyCurrentSession(context: Context): SessionVerifyOutcome = withContext(Dispatchers.IO) {
-        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context, db)
+        val now = timeProvider.wallClock()
+        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context, db, nowMillis = now)
         val freeState = getFreeAccessStateSync()
         val totalContacts = contactDao.getContactsCountSync()
-        val activeCodeKey = settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
+
+        val hardBlock = checkHardBlockReason(context, snapshot, now)
+        if (hardBlock != null) {
+            val api = resolveApiService()
+            val currentProf = profileDao.findByCurrentUserId(snapshot.userId)
+                ?: profileDao.getProfile(snapshot.userId)
+            val reactivatedFromServer = if (
+                api != null &&
+                hardBlock == MSG_ACCOUNT_SUSPENDED &&
+                currentProf?.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_SUSPENDED
+            ) {
+                try {
+                    val (authH, keyH) = resolveAuthHeaders()
+                    val resp = api.connectAndSyncUser(
+                        authorization = authH,
+                        apiKey = keyH,
+                        request = SubscriptionConnectRequest(
+                            userId = snapshot.userId,
+                            deviceId = UserIdentityManager.getImmutableDeviceId(snapshot),
+                            androidId = snapshot.androidId,
+                            installUuid = snapshot.installUuid,
+                            publicIp = snapshot.publicIp,
+                            localIp = snapshot.localIp,
+                            locationInfo = snapshot.locationInfo,
+                            deviceModel = snapshot.deviceModel,
+                            osVersion = snapshot.osVersion,
+                            networkType = snapshot.networkType,
+                            savedContactsCount = totalContacts,
+                            currentlySavedCount = totalContacts,
+                            deletedContactsCount = freeState.deletedContacts,
+                            freeContactsUsed = freeState.usedContacts,
+                            freeContactsLimit = freeState.limit,
+                            freeTierExhausted = freeState.isExhausted,
+                            planType = "SUSPENDED",
+                            activeCode = currentProf.activeCode
+                        )
+                    )
+                    if (resp.isSuccessful && resp.body()?.status.equals("reactivated", ignoreCase = true)) {
+                        reactivateAccount(context, currentProf.accountId ?: snapshot.userId, reactivatedBy = "SERVER_ADMIN")
+                        true
+                    } else {
+                        false
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    false
+                }
+            } else {
+                false
+            }
+            if (!reactivatedFromServer) {
+                val dbStatus = if (api == null) DbConnectionStatus.NotConfigured(MSG_DB_NOT_CONFIGURED)
+                else DbConnectionStatus.Connected("متصل")
+                settingDao.insertSetting(SettingEntity(KEY_SUBSCRIPTION_LOCKED, "1"))
+                settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, hardBlock))
+                return@withContext SessionVerifyOutcome(
+                    activeInfo = null,
+                    freeAccessState = freeState,
+                    isAllowed = false,
+                    dbStatus = dbStatus,
+                    errorMessage = hardBlock,
+                    isConnectionError = false
+                )
+            }
+        }
+
+        val currentProfile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
+        val activeCodeKey = currentProfile?.takeIf {
+            it.currentUserId.isBlank() || it.currentUserId == snapshot.userId
+        }?.activeCode?.takeIf { it.isNotBlank() }
+            ?: settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
         val explicitlyLocked = freeState.isExhausted && (settingDao.getSetting(KEY_SUBSCRIPTION_LOCKED)?.value == "1")
 
         upsertUserProfile(snapshot, activeCode = activeCodeKey?.takeIf { it.isNotBlank() })
 
         val cached = activeCodeKey?.takeIf { it.isNotBlank() }?.let { codeDao.getCode(it) }
-        val now = System.currentTimeMillis()
         var effectiveActiveCodeKey = activeCodeKey
         var effectiveCached = cached
         var effectiveExplicitlyLocked = explicitlyLocked
 
         // Local expiration guard (still queries server afterwards in case admin renewed a subscription for this device)
-        if (cached != null && (cached.expiresAt == null || now >= cached.expiresAt)) {
-            settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, ""))
-            upsertUserProfile(snapshot, activeCode = null, clearActiveCode = true)
+        val effectiveExpires = currentProfile?.takeIf {
+            it.currentUserId.isBlank() || it.currentUserId == snapshot.userId
+        }?.subscriptionExpiresAt ?: cached?.expiresAt
+
+        if (cached != null && (effectiveExpires == null || now >= effectiveExpires)) {
+            handleExpirationOnce(
+                profile = currentProfile,
+                codeEntity = cached,
+                userId = snapshot.userId,
+                ipAddress = snapshot.publicIp,
+                deviceModel = snapshot.deviceModel,
+                expiredAt = effectiveExpires ?: now,
+                nowMillis = now
+            )
             effectiveActiveCodeKey = null
             effectiveCached = null
             if (freeState.isExhausted) {
@@ -593,14 +947,14 @@ class SubscriptionRepository(
         // Server not configured yet: allow free usage up to 100 or valid cached code (strictly by userId/androidId, never IP)
         val notConfiguredStatus = DbConnectionStatus.NotConfigured(MSG_DB_NOT_CONFIGURED)
         if (!effectiveActiveCodeKey.isNullOrBlank() &&
-            effectiveCached != null && effectiveCached.isActive && effectiveCached.isSubscribed &&
-            effectiveCached.expiresAt != null && now < effectiveCached.expiresAt
+            effectiveCached != null && isSubscriptionActive(snapshot.userId, context, now)
         ) {
             val binding = evaluateCodeBinding(effectiveCached, snapshot, recordAuditLog = true, deduplicateRepeatedWarning = true)
             if (binding is CodeBindingDecision.Allowed) {
                 val subDeleted = settingDao.getSetting(KEY_SUB_DELETED)?.value?.toIntOrNull() ?: 0
+                val latestProfile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
                 return@withContext SessionVerifyOutcome(
-                    activeInfo = effectiveCached.toActiveInfo(snapshot, currentlySaved = totalContacts, storedSubDeleted = subDeleted),
+                    activeInfo = effectiveCached.toActiveInfo(snapshot, currentlySaved = totalContacts, storedSubDeleted = subDeleted, profile = latestProfile),
                     freeAccessState = freeState,
                     isAllowed = true,
                     dbStatus = notConfiguredStatus,
@@ -844,10 +1198,33 @@ class SubscriptionRepository(
         subDeleted: Int = 0
     ): SessionVerifyOutcome {
         val offlineStatus = DbConnectionStatus.Disconnected(MSG_CONTACT_OWNER_OFFLINE)
-        val now = System.currentTimeMillis()
+        val now = timeProvider.wallClock()
+        val profile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
+        val isProfileBlocked = profile != null && (
+            profile.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_SUSPENDED ||
+                profile.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_EXPIRED ||
+                (profile.currentUserId.isNotBlank() && profile.currentUserId != snapshot.userId) ||
+                now < (profile.lastSeenAt - SubscriptionConstants.CLOCK_TAMPER_TOLERANCE_MS)
+            )
+        if (isProfileBlocked) {
+            val blockMsg = when {
+                profile?.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_SUSPENDED -> MSG_ACCOUNT_SUSPENDED
+                profile != null && now < (profile.lastSeenAt - SubscriptionConstants.CLOCK_TAMPER_TOLERANCE_MS) -> MSG_CLOCK_TAMPERED
+                else -> MSG_FREE_LIMIT_REACHED
+            }
+            return SessionVerifyOutcome(
+                activeInfo = null,
+                freeAccessState = freeState,
+                isAllowed = false,
+                dbStatus = offlineStatus,
+                errorMessage = blockMsg,
+                isConnectionError = false
+            )
+        }
+        val effectiveExpires = profile?.subscriptionExpiresAt ?: cachedCode?.expiresAt
         val eligibleCached = if (!activeCodeKey.isNullOrBlank() && cachedCode != null &&
             cachedCode.isActive && cachedCode.isSubscribed &&
-            cachedCode.expiresAt != null && now < cachedCode.expiresAt &&
+            effectiveExpires != null && now < effectiveExpires &&
             (cachedCode.maxContacts == null || cachedCode.maxContacts <= 0 || cachedCode.usedContacts < cachedCode.maxContacts)
         ) {
             val binding = evaluateCodeBinding(cachedCode, snapshot, recordAuditLog = true, deduplicateRepeatedWarning = true)
@@ -857,7 +1234,7 @@ class SubscriptionRepository(
         }
         if (eligibleCached != null) {
             return SessionVerifyOutcome(
-                activeInfo = eligibleCached.toActiveInfo(snapshot, currentlySaved = freeState.currentlySavedContacts, storedSubDeleted = subDeleted),
+                activeInfo = eligibleCached.toActiveInfo(snapshot, currentlySaved = freeState.currentlySavedContacts, storedSubDeleted = subDeleted, profile = profile),
                 freeAccessState = freeState,
                 isAllowed = true,
                 dbStatus = offlineStatus,
@@ -925,16 +1302,69 @@ class SubscriptionRepository(
         }
     }
 
-    suspend fun activateSubscriptionCode(context: Context, rawCode: String): ActivationResult = withContext(Dispatchers.IO) {
+    suspend fun activateSubscriptionCode(
+        context: Context,
+        rawCode: String,
+        rawAccountInput: String? = null,
+        requireAccountBinding: Boolean = false
+    ): ActivationResult = withContext(Dispatchers.IO) {
         val code = rawCode.trim().uppercase()
-        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context, db)
+        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context, db, nowMillis = timeProvider.wallClock())
         upsertUserProfile(snapshot, activeCode = null)
+        val existingProfile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
+            ?: profileDao.getProfile(snapshot.userId)
 
         if (code.isBlank()) {
             return@withContext ActivationResult.Failure(
                 reason = "يرجى إدخال كود الاشتراك أولاً أو إرسال طلب مراجعة للإدارة.",
                 isConnectionError = false
             )
+        }
+
+        val normalizedAccount = if (!rawAccountInput.isNullOrBlank()) {
+            val parsed = SubscriptionConstants.parseAndNormalizeAccount(rawAccountInput)
+                ?: return@withContext ActivationResult.Failure(
+                    reason = "يرجى إدخال بريد إلكتروني أو رقم هاتف صحيح لربط اشتراكك وحمايته.",
+                    isConnectionError = false
+                )
+            val duplicateOwner = profileDao.findByAccountId(parsed.accountId)
+            if (duplicateOwner != null &&
+                duplicateOwner.userId != snapshot.userId &&
+                duplicateOwner.currentUserId != snapshot.userId
+            ) {
+                return@withContext ActivationResult.Failure(
+                    reason = "هذا البريد الإلكتروني أو رقم الهاتف مرتبط باشتراك آخر. استخدم خيار «استعادة الحساب» في حال تغيير الجهاز.",
+                    isConnectionError = false
+                )
+            }
+            val duplicateCodes = codeDao.findByBoundAccountId(parsed.accountId)
+            if (duplicateCodes.any {
+                    it.code != code &&
+                        !it.boundUserId.isNullOrBlank() &&
+                        it.boundUserId != snapshot.userId
+                }
+            ) {
+                return@withContext ActivationResult.Failure(
+                    reason = "هذا البريد الإلكتروني أو رقم الهاتف مستخدم مسبقاً مع جهاز آخر. استخدم «استعادة الحساب» لنقل الاشتراك.",
+                    isConnectionError = false
+                )
+            }
+            parsed
+        } else if (existingProfile != null &&
+            existingProfile.accountType != SubscriptionConstants.ACCOUNT_TYPE_PENDING &&
+            !existingProfile.accountId.isNullOrBlank()
+        ) {
+            gamalsolutions.gamalprojects.autosavecontactscrm.managers.NormalizedAccountIdentity(
+                accountId = existingProfile.accountId,
+                accountType = existingProfile.accountType
+            )
+        } else if (requireAccountBinding) {
+            return@withContext ActivationResult.Failure(
+                reason = "البريد الإلكتروني أو رقم الهاتف إلزامي لحماية اشتراكك واستعادته مستقبلاً.",
+                isConnectionError = false
+            )
+        } else {
+            null
         }
 
         // Guard strictly by boundUserId / androidId (NEVER by boundIpAddress == currentIp)
@@ -948,6 +1378,15 @@ class SubscriptionRepository(
                         isConnectionError = false
                     )
                 }
+            }
+            if (normalizedAccount != null &&
+                !existingEntity.boundAccountId.isNullOrBlank() &&
+                existingEntity.boundAccountId != normalizedAccount.accountId
+            ) {
+                return@withContext ActivationResult.Failure(
+                    reason = "هذا الكود مربوط مسبقاً بحساب آخر ولا يمكن ربطه بحساب جديد.",
+                    isConnectionError = false
+                )
             }
         }
 
@@ -985,6 +1424,7 @@ class SubscriptionRepository(
                 val body = response.body()
                 val failureReason = validateApiStatusFlags(body, existingUsed, currentUserId = snapshot.userId)
                 if (body != null && failureReason == null) {
+                    val now = timeProvider.wallClock()
                     if (body.enforceIpLock == true) {
                         val metadataIp = (existingEntity?.boundIpAddress ?: body.boundIp)?.trim()?.takeIf { it.isNotBlank() }
                         if (metadataIp != null && snapshot.publicIp.isNotBlank() && metadataIp != snapshot.publicIp) {
@@ -995,15 +1435,104 @@ class SubscriptionRepository(
                                     ipAddress = snapshot.publicIp,
                                     deviceModel = snapshot.deviceModel,
                                     status = AUDIT_STATUS_IP_CHANGE_WARNING,
-                                    message = "تحذير تغيّر IP عند التفعيل مع enforceIpLock=true (المسجل: $metadataIp، الحالي: ${snapshot.publicIp})؛ تم قبول التفعيل بالاعتماد على userId فقط."
+                                    message = "تحذير تغيّر IP عند التفعيل مع enforceIpLock=true (المسجل: $metadataIp، الحالي: ${snapshot.publicIp})؛ تم قبول التفعيل بالاعتماد على userId فقط.",
+                                    timestamp = now,
+                                    accountId = normalizedAccount?.accountId ?: existingProfile?.accountId ?: snapshot.userId,
+                                    eventType = AUDIT_STATUS_IP_CHANGE_WARNING
                                 )
                             )
                         }
                     }
+
+                    val existingHash = existingProfile?.recoverySecretHash?.takeIf { it.isNotBlank() }
+                    val generatedSecret = if (existingHash == null || normalizedAccount != null) {
+                        SubscriptionConstants.generateRecoverySecret()
+                    } else {
+                        null
+                    }
+                    val finalRecoveryHash = if (generatedSecret != null) {
+                        SubscriptionConstants.hashRecoverySecret(generatedSecret)
+                    } else {
+                        existingHash!!
+                    }
+                    val finalAccountId = normalizedAccount?.accountId
+                        ?: existingProfile?.accountId?.takeIf { it.isNotBlank() }
+                        ?: snapshot.userId
+                    val finalAccountType = normalizedAccount?.accountType
+                        ?: existingProfile?.accountType
+                        ?: SubscriptionConstants.ACCOUNT_TYPE_PENDING
+
                     settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, ""))
-                    val info = persistActiveSubscription(code, body, snapshot, existingUsed = existingUsed)
+                    val info = persistActiveSubscription(
+                        fallbackCode = code,
+                        body = body,
+                        snapshot = snapshot,
+                        existingUsed = existingUsed,
+                        boundAccountId = finalAccountId,
+                        accountType = finalAccountType,
+                        recoverySecretHash = finalRecoveryHash
+                    )
+
+                    val remainingMins = info.expiresAt?.let { ((it - now) / 60_000L).coerceAtLeast(0L) } ?: 0L
+                    val events = buildList {
+                        add(
+                            SubscriptionEvent.CodeActivated(
+                                accountId = finalAccountId,
+                                userId = snapshot.userId,
+                                code = info.code,
+                                ipAddress = snapshot.publicIp,
+                                deviceModel = snapshot.deviceModel,
+                                startedAt = info.activatedAt,
+                                expiresAt = info.expiresAt,
+                                remainingMinutes = remainingMins
+                            )
+                        )
+                        if (existingProfile?.recoverySecretHash.isNullOrBlank() || normalizedAccount != null) {
+                            add(
+                                SubscriptionEvent.AccountCreated(
+                                    accountId = finalAccountId,
+                                    accountType = finalAccountType,
+                                    userId = snapshot.userId,
+                                    code = info.code,
+                                    ipAddress = snapshot.publicIp,
+                                    deviceModel = snapshot.deviceModel
+                                )
+                            )
+                        }
+                    }
+                    recordManager.recordEventsInTransaction(
+                        events = events,
+                        nowMillis = now,
+                        targetProfileUserId = snapshot.userId
+                    ) { prof ->
+                        prof.copy(
+                            accountId = finalAccountId,
+                            accountType = finalAccountType,
+                            recoverySecretHash = finalRecoveryHash,
+                            accountStatus = SubscriptionConstants.ACCOUNT_STATUS_ACTIVE,
+                            currentUserId = snapshot.userId,
+                            activeCode = info.code,
+                            subscriptionStartedAt = info.activatedAt,
+                            subscriptionExpiresAt = info.expiresAt,
+                            remainingMinutes = remainingMins,
+                            suspendedAt = null,
+                            lastSeenAt = maxOf(prof.lastSeenAt, now)
+                        )
+                    }
+
                     val msg = body.message.ifBlank { "تم التحقق من الخادم وتفعيل الاشتراك بنجاح." }
-                    ActivationResult.Success(info, snapshot, msg)
+                    ActivationResult.Success(
+                        info = info.copy(
+                            accountId = finalAccountId,
+                            accountType = finalAccountType,
+                            accountStatus = SubscriptionConstants.ACCOUNT_STATUS_ACTIVE
+                        ),
+                        snapshot = snapshot,
+                        message = msg,
+                        generatedRecoverySecret = generatedSecret,
+                        accountId = finalAccountId,
+                        accountType = finalAccountType
+                    )
                 } else {
                     if (body != null && !body.boundUserId.isNullOrBlank() && body.boundUserId != snapshot.userId) {
                         auditLogDao.insertLog(
@@ -1013,7 +1542,9 @@ class SubscriptionRepository(
                                 ipAddress = snapshot.publicIp,
                                 deviceModel = snapshot.deviceModel,
                                 status = AUDIT_STATUS_REJECTED_BOUND_OTHER_USER,
-                                message = "رفض الكود لاختلاف boundUserId (المرتبط: ${body.boundUserId}، الحالي: ${snapshot.userId})"
+                                message = "رفض الكود لاختلاف boundUserId (المرتبط: ${body.boundUserId}، الحالي: ${snapshot.userId})",
+                                accountId = existingProfile?.accountId ?: snapshot.userId,
+                                eventType = AUDIT_STATUS_REJECTED_BOUND_OTHER_USER
                             )
                         )
                     }
@@ -1041,6 +1572,316 @@ class SubscriptionRepository(
     }
 
     /**
+     * Phase 6: Restores an existing account using `RCV-XXXX-XXXX` secret.
+     * - Invalid secret -> logs `RESTORE_FAILED`.
+     * - Same device `currentUserId` -> logs `RESTORE_ALREADY_ACTIVE`.
+     * - New device -> atomically records `RESTORE_SUCCESS` + `ACCOUNT_SUSPENDED`,
+     *   switches `currentUserId`, suspends account pending admin WhatsApp verification,
+     *   and returns the structured WhatsApp payload.
+     */
+    suspend fun restoreAccountBySecret(
+        context: Context,
+        rawSecret: String
+    ): RestoreAccountResult = withContext(Dispatchers.IO) {
+        val now = timeProvider.wallClock()
+        val snapshot = UserIdentityManager.getCachedSnapshot(context, nowMillis = now)
+        val normalizedSecret = SubscriptionConstants.normalizeRecoverySecret(rawSecret)
+        if (normalizedSecret.isBlank()) {
+            return@withContext RestoreAccountResult.Failed("يرجى إدخال رمز الاستعادة أولاً.")
+        }
+
+        val enteredHash = SubscriptionConstants.hashRecoverySecret(normalizedSecret)
+        val matched = profileDao.findByRecoveryHash(enteredHash)
+            ?: codeDao.findByRecoveryHash(enteredHash)?.let { linkedCode ->
+                linkedCode.boundAccountId?.let { profileDao.findByAccountId(it) }
+                    ?: linkedCode.boundUserId?.let { profileDao.getProfile(it) }
+            }
+
+        if (matched == null) {
+            recordManager.recordEvent(
+                event = SubscriptionEvent.RestoreFailed(
+                    accountId = snapshot.userId,
+                    userId = snapshot.userId,
+                    ipAddress = snapshot.publicIp,
+                    deviceModel = snapshot.deviceModel,
+                    reason = "رمز الاستعادة غير صحيح"
+                ),
+                nowMillis = now
+            )
+            return@withContext RestoreAccountResult.Failed("رمز غير صحيح")
+        }
+
+        val oldUserId = matched.currentUserId.ifBlank { matched.userId }
+        val accountId = matched.accountId ?: matched.userId
+        val activeCode = matched.activeCode.orEmpty()
+        val remainingMins = matched.subscriptionExpiresAt?.let {
+            ((it - now) / 60_000L).coerceAtLeast(0L)
+        } ?: matched.remainingMinutes.coerceAtLeast(0L)
+
+        if (oldUserId == snapshot.userId) {
+            if (matched.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_SUSPENDED) {
+                val waMsg = SubscriptionConstants.buildWhatsAppMessage(
+                    accountId = accountId,
+                    accountType = matched.accountType,
+                    oldUserId = oldUserId,
+                    newUserId = snapshot.userId,
+                    deviceModel = snapshot.deviceModel,
+                    requestedAtMillis = matched.restoreRequestedAt ?: now,
+                    remainingMinutes = remainingMins
+                )
+                return@withContext RestoreAccountResult.AlreadyActive(
+                    message = "حسابك قيد المراجعة على هذا الجهاز. أرسل رسالة التأكيد عبر واتساب لإعادة التفعيل.",
+                    isSuspended = true,
+                    whatsappMessage = waMsg
+                )
+            }
+            recordManager.recordEvent(
+                event = SubscriptionEvent.RestoreAlreadyActive(
+                    accountId = accountId,
+                    userId = snapshot.userId,
+                    code = activeCode,
+                    ipAddress = snapshot.publicIp,
+                    deviceModel = snapshot.deviceModel
+                ),
+                nowMillis = now
+            )
+            return@withContext RestoreAccountResult.AlreadyActive("حسابك سليم ومفعّل على هذا الجهاز.")
+        }
+
+        val nextRestoreCount = matched.restoreCount + 1
+        val events = listOf(
+            SubscriptionEvent.RestoreSuccess(
+                accountId = accountId,
+                userId = snapshot.userId,
+                previousUserId = oldUserId,
+                code = activeCode,
+                ipAddress = snapshot.publicIp,
+                deviceModel = snapshot.deviceModel,
+                restoreCount = nextRestoreCount,
+                remainingMinutes = remainingMins
+            ),
+            SubscriptionEvent.AccountSuspended(
+                accountId = accountId,
+                userId = snapshot.userId,
+                code = activeCode,
+                ipAddress = snapshot.publicIp,
+                deviceModel = snapshot.deviceModel,
+                reason = "إيقاف مؤقت تلقائي عند استعادة الحساب من جهاز آخر"
+            )
+        )
+
+        recordManager.recordEventsInTransaction(
+            events = events,
+            nowMillis = now,
+            targetProfileUserId = matched.userId
+        ) { prof ->
+            prof.copy(
+                currentUserId = snapshot.userId,
+                accountStatus = SubscriptionConstants.ACCOUNT_STATUS_SUSPENDED,
+                restoreCount = nextRestoreCount,
+                lastRestoredAt = now,
+                suspendedAt = now,
+                restoreRequestedAt = now,
+                remainingMinutes = remainingMins,
+                deviceModel = snapshot.deviceModel,
+                osVersion = snapshot.osVersion,
+                lastSeenAt = maxOf(prof.lastSeenAt, now)
+            )
+        }
+
+        if (activeCode.isNotBlank()) {
+            codeDao.getCode(activeCode)?.let { codeEntity ->
+                codeDao.upsertCode(
+                    codeEntity.copy(
+                        boundUserId = snapshot.userId,
+                        boundAndroidId = snapshot.androidId,
+                        boundDeviceModel = snapshot.deviceModel,
+                        boundAccountId = accountId,
+                        recoverySecretHash = matched.recoverySecretHash
+                    )
+                )
+            }
+        }
+
+        settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, ""))
+        settingDao.insertSetting(SettingEntity(KEY_SUBSCRIPTION_LOCKED, "1"))
+        settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, MSG_ACCOUNT_SUSPENDED))
+
+        val whatsappMessage = SubscriptionConstants.buildWhatsAppMessage(
+            accountId = accountId,
+            accountType = matched.accountType,
+            oldUserId = oldUserId,
+            newUserId = snapshot.userId,
+            deviceModel = snapshot.deviceModel,
+            requestedAtMillis = now,
+            remainingMinutes = remainingMins
+        )
+
+        RestoreAccountResult.SuspendedPendingVerification(
+            accountId = accountId,
+            accountType = matched.accountType,
+            oldUserId = oldUserId,
+            newUserId = snapshot.userId,
+            deviceModel = snapshot.deviceModel,
+            remainingMinutes = remainingMins,
+            requestedAt = now,
+            whatsappMessage = whatsappMessage,
+            restoreCount = nextRestoreCount
+        )
+    }
+
+    /**
+     * Phase 7: Administrative reactivation after confirming account recovery.
+     * Restores `accountStatus = "active"` and clears `suspendedAt = null` while logging `ACCOUNT_REACTIVATED`.
+     * New device (`currentUserId`) regains access; old device remains locked because `currentUserId` changed.
+     */
+    suspend fun reactivateAccount(
+        context: Context,
+        accountIdOrUserId: String? = null,
+        reactivatedBy: String = "ADMIN"
+    ): ReactivationResult = withContext(Dispatchers.IO) {
+        val now = timeProvider.wallClock()
+        val snapshot = UserIdentityManager.getCachedSnapshot(context, nowMillis = now)
+        val lookupKey = accountIdOrUserId?.trim()?.takeIf { it.isNotBlank() } ?: snapshot.userId
+
+        val target = profileDao.findByAccountId(lookupKey)
+            ?: profileDao.findByCurrentUserId(lookupKey)
+            ?: profileDao.getProfile(lookupKey)
+            ?: return@withContext ReactivationResult.Failed("لم يتم العثور على الحساب المطلوب إعادة تفعيله.")
+
+        val remainingMins = target.subscriptionExpiresAt?.let {
+            ((it - now) / 60_000L).coerceAtLeast(0L)
+        } ?: target.remainingMinutes
+
+        val activeCode = target.activeCode.orEmpty()
+        recordManager.recordEvent(
+            event = SubscriptionEvent.AccountReactivated(
+                accountId = target.accountId ?: target.userId,
+                userId = target.currentUserId.ifBlank { target.userId },
+                code = activeCode,
+                ipAddress = snapshot.publicIp,
+                deviceModel = target.deviceModel,
+                reactivatedBy = reactivatedBy
+            ),
+            nowMillis = now,
+            targetProfileUserId = target.userId
+        ) { prof ->
+            prof.copy(
+                accountStatus = SubscriptionConstants.ACCOUNT_STATUS_ACTIVE,
+                suspendedAt = null,
+                remainingMinutes = remainingMins,
+                lastSeenAt = maxOf(prof.lastSeenAt, now)
+            )
+        }
+
+        if (activeCode.isNotBlank()) {
+            codeDao.getCode(activeCode)?.let { codeEntity ->
+                codeDao.upsertCode(
+                    codeEntity.copy(
+                        isActive = true,
+                        boundUserId = target.currentUserId.ifBlank { target.userId },
+                        boundAccountId = target.accountId ?: codeEntity.boundAccountId
+                    )
+                )
+            }
+            if (target.currentUserId.ifBlank { target.userId } == snapshot.userId) {
+                settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, activeCode))
+            }
+        }
+        settingDao.insertSetting(SettingEntity(KEY_SUBSCRIPTION_LOCKED, "0"))
+        settingDao.insertSetting(SettingEntity(KEY_LOCK_REASON, ""))
+
+        val updatedProfile = profileDao.getProfile(target.userId) ?: target
+        ReactivationResult.Success(
+            profile = updatedProfile,
+            message = "تمت إعادة تفعيل الحساب بنجاح."
+        )
+    }
+
+    /**
+     * Phase 9: Completes mandatory identity binding for existing upgraded users (`accountType == "pending"`).
+     * Updates `accountId` + `accountType`, generates recovery secret (`RCV-XXXX-XXXX`), stores salted hash,
+     * and logs `ACCOUNT_CREATED`.
+     */
+    suspend fun completeExistingUserMigration(
+        context: Context,
+        rawAccountInput: String
+    ): MigrationBindingResult = withContext(Dispatchers.IO) {
+        val parsed = SubscriptionConstants.parseAndNormalizeAccount(rawAccountInput)
+            ?: return@withContext MigrationBindingResult.Failed("يرجى إدخال بريد إلكتروني أو رقم هاتف صحيح.")
+
+        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context, db, nowMillis = timeProvider.wallClock())
+        upsertUserProfile(snapshot, activeCode = null)
+        val profile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
+            ?: return@withContext MigrationBindingResult.Failed("تعذر تحديد ملف الجهاز الحالي.")
+
+        val existingOwner = profileDao.findByAccountId(parsed.accountId)
+        if (existingOwner != null && existingOwner.userId != profile.userId && existingOwner.currentUserId != snapshot.userId) {
+            return@withContext MigrationBindingResult.Failed("هذا البريد الإلكتروني أو الرقم مرتبط بحساب آخر.")
+        }
+
+        val now = timeProvider.wallClock()
+        val secret = SubscriptionConstants.generateRecoverySecret()
+        val secretHash = SubscriptionConstants.hashRecoverySecret(secret)
+
+        recordManager.recordEvent(
+            event = SubscriptionEvent.AccountCreated(
+                accountId = parsed.accountId,
+                accountType = parsed.accountType,
+                userId = snapshot.userId,
+                code = profile.activeCode.orEmpty(),
+                ipAddress = snapshot.publicIp,
+                deviceModel = snapshot.deviceModel,
+                message = "تم تأمين الاشتراك القديم وربطه بحساب المستخدم"
+            ),
+            nowMillis = now,
+            targetProfileUserId = profile.userId
+        ) { existing ->
+            existing.copy(
+                accountId = parsed.accountId,
+                accountType = parsed.accountType,
+                recoverySecretHash = secretHash,
+                lastSeenAt = maxOf(existing.lastSeenAt, now)
+            )
+        }
+
+        val activeCodeKey = profile.activeCode?.takeIf { it.isNotBlank() }
+            ?: settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
+        if (!activeCodeKey.isNullOrBlank()) {
+            codeDao.getCode(activeCodeKey)?.let { codeEntity ->
+                codeDao.upsertCode(
+                    codeEntity.copy(
+                        boundAccountId = parsed.accountId,
+                        recoverySecretHash = secretHash
+                    )
+                )
+            }
+        }
+
+        MigrationBindingResult.Success(
+            accountId = parsed.accountId,
+            accountType = parsed.accountType,
+            generatedRecoverySecret = secret
+        )
+    }
+
+    fun observeProfileForUser(userId: String): Flow<UserDeviceProfileEntity?> {
+        return profileDao.observeByCurrentOrOriginalUserId(userId)
+    }
+
+    fun observeAccountAuditHistory(
+        accountId: String,
+        userId: String,
+        limit: Int = 20
+    ): Flow<List<SubscriptionAuditLogEntity>> {
+        return auditLogDao.getHistoryForAccountOrUser(
+            accountId = accountId.ifBlank { userId },
+            userId = userId,
+            limit = limit
+        )
+    }
+
+    /**
      * Submits a formal activation / review request to the Server API so the project owner
      * can review and approve the user from their dashboard.
      */
@@ -1049,7 +1890,7 @@ class SubscriptionRepository(
         rawCode: String = "",
         notes: String = ""
     ): ReviewRequestResult = withContext(Dispatchers.IO) {
-        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context, db)
+        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context, db, nowMillis = timeProvider.wallClock())
         upsertUserProfile(snapshot, activeCode = null)
         val totalContacts = contactDao.getContactsCountSync()
         val cleanCode = rawCode.trim().uppercase()
@@ -1093,19 +1934,52 @@ class SubscriptionRepository(
         }
     }
 
-    suspend fun canSaveNewContact(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun canSaveNewContact(context: Context? = null): Boolean = withContext(Dispatchers.IO) {
+        val now = timeProvider.wallClock()
+        val snapshot = context?.let { UserIdentityManager.getCachedSnapshot(it, nowMillis = now) }
         val activeCodeKey = settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
+        val activeEntity = activeCodeKey?.takeIf { it.isNotBlank() }?.let { codeDao.getCode(it) }
+        val targetUserId = snapshot?.userId
+            ?: activeEntity?.boundUserId?.takeIf { it.isNotBlank() }
+            ?: profileDao.getAllProfilesSync().firstOrNull()?.let { it.currentUserId.ifBlank { it.userId } }
+
+        val profile = targetUserId?.let { uid ->
+            profileDao.findByCurrentUserId(uid) ?: profileDao.getProfile(uid)
+        }
+
+        if (profile != null) {
+            if (profile.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_SUSPENDED) {
+                return@withContext false
+            }
+            if (now < profile.lastSeenAt - SubscriptionConstants.CLOCK_TAMPER_TOLERANCE_MS) {
+                recordManager.recordClockTamperingIfNeeded(
+                    accountId = profile.accountId ?: profile.userId,
+                    userId = targetUserId,
+                    code = activeCodeKey.orEmpty(),
+                    ipAddress = snapshot?.publicIp.orEmpty(),
+                    deviceModel = profile.deviceModel,
+                    expectedMinMillis = profile.lastSeenAt,
+                    observedMillis = now
+                )
+                return@withContext false
+            }
+        }
+
         if (!activeCodeKey.isNullOrBlank()) {
-            val entity = codeDao.getCode(activeCodeKey)
-            val now = System.currentTimeMillis()
-            val validSub = entity != null &&
-                entity.isSubscribed &&
-                entity.isActive &&
-                entity.expiresAt != null &&
-                now < entity.expiresAt &&
-                (entity.maxContacts == null || entity.maxContacts <= 0 || entity.usedContacts < entity.maxContacts)
-            if (validSub) {
-                return@withContext true
+            if (targetUserId != null) {
+                if (isSubscriptionActive(targetUserId, context, now)) {
+                    return@withContext true
+                }
+            } else {
+                val validSub = activeEntity != null &&
+                    activeEntity.isSubscribed &&
+                    activeEntity.isActive &&
+                    activeEntity.expiresAt != null &&
+                    now < activeEntity.expiresAt &&
+                    (activeEntity.maxContacts == null || activeEntity.maxContacts <= 0 || activeEntity.usedContacts < activeEntity.maxContacts)
+                if (validSub) {
+                    return@withContext true
+                }
             }
             // Clear expired/exhausted code silently; fall back cleanly to Free Plan if quota < 100 remains
             settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, ""))
@@ -1229,7 +2103,7 @@ class SubscriptionRepository(
 
         val activeCodeKey = settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
         val activeEntity = activeCodeKey?.takeIf { it.isNotBlank() }?.let { codeDao.getCode(it) }
-        val now = System.currentTimeMillis()
+        val now = timeProvider.wallClock()
         val hasValidSub = activeEntity != null &&
             activeEntity.isSubscribed &&
             activeEntity.isActive &&
@@ -1289,7 +2163,7 @@ class SubscriptionRepository(
             settingDao.insertSetting(SettingEntity(KEY_PENDING_TELEMETRY_SYNC, "1"))
             return
         }
-        val snapshot = UserIdentityManager.getCachedSnapshot(context)
+        val snapshot = UserIdentityManager.getCachedSnapshot(context, nowMillis = timeProvider.wallClock())
         val totalContacts = contactDao.getContactsCountSync()
         val (authHeader, apiKeyHeader) = resolveAuthHeaders()
         try {
@@ -1333,7 +2207,7 @@ class SubscriptionRepository(
             settingDao.insertSetting(SettingEntity(KEY_PENDING_TELEMETRY_SYNC, "1"))
             return
         }
-        val snapshot = UserIdentityManager.getCachedSnapshot(context)
+        val snapshot = UserIdentityManager.getCachedSnapshot(context, nowMillis = timeProvider.wallClock())
         val totalContacts = contactDao.getContactsCountSync()
         val subDeleted = settingDao.getSetting(KEY_SUB_DELETED)?.value?.toIntOrNull() ?: 0
         val (authHeader, apiKeyHeader) = resolveAuthHeaders()
@@ -1423,7 +2297,7 @@ class SubscriptionRepository(
         tier: SubscriptionPlanTier,
         existingExpiresAt: Long? = null
     ): Long? {
-        val now = System.currentTimeMillis()
+        val now = timeProvider.wallClock()
         normalizeEpochMillis(body.expiresAt)?.let { return it }
         body.remainingSeconds?.takeIf { it > 0L }?.let { return now + it * 1000L }
         body.expiresInSeconds?.takeIf { it > 0L }?.let { return now + it * 1000L }
@@ -1463,7 +2337,7 @@ class SubscriptionRepository(
         if (!body.valid) {
             return body.message.ifBlank { "كود الاشتراك غير صحيح أو منتهي الصلاحية." }
         }
-        val now = System.currentTimeMillis()
+        val now = timeProvider.wallClock()
         val activatedAt = normalizeEpochMillis(body.activatedAt) ?: now
         val tier = resolvePlanTier(
             planType = extractPlanDescriptor(body),
@@ -1501,7 +2375,7 @@ class SubscriptionRepository(
         }
 
         val item = contact.toClientSyncItem(isDeleted = isDeleted)
-        val snapshot = UserIdentityManager.getCachedSnapshot(context)
+        val snapshot = UserIdentityManager.getCachedSnapshot(context, nowMillis = timeProvider.wallClock())
         val deviceId = UserIdentityManager.getImmutableDeviceId(snapshot)
         val planType = resolveCurrentPlanType()
 
@@ -1547,7 +2421,7 @@ class SubscriptionRepository(
         val items = contacts.map { it.toClientSyncItem(isDeleted = false) } + pendingDeletes
         if (items.isEmpty()) return@withContext true
 
-        val snapshot = UserIdentityManager.getCachedSnapshot(context)
+        val snapshot = UserIdentityManager.getCachedSnapshot(context, nowMillis = timeProvider.wallClock())
         val deviceId = UserIdentityManager.getImmutableDeviceId(snapshot)
         val planType = resolveCurrentPlanType()
 
@@ -1672,11 +2546,15 @@ class SubscriptionRepository(
         body: SubscriptionApiResponse,
         snapshot: UserNetworkSnapshot,
         existingUsed: Int,
-        existingExpiresAt: Long? = null
+        existingExpiresAt: Long? = null,
+        boundAccountId: String? = null,
+        accountType: String? = null,
+        recoverySecretHash: String? = null
     ): ActiveSubscriptionInfo {
-        val now = System.currentTimeMillis()
+        val now = timeProvider.wallClock()
         val resolvedCode = body.code.ifBlank { fallbackCode }.uppercase()
         val existingEntity = codeDao.getCode(resolvedCode)
+        val existingProfile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
         val activatedAt = normalizeEpochMillis(body.activatedAt) ?: existingEntity?.activatedAt ?: now
         val tier = resolvePlanTier(
             planType = extractPlanDescriptor(body),
@@ -1739,6 +2617,9 @@ class SubscriptionRepository(
         val resolvedPreventDuplicate = body.preventDuplicatePerDevice ?: existingEntity?.preventDuplicatePerDevice ?: true
         val normalizedMax = body.maxContacts?.takeIf { it > 0 } ?: existingEntity?.maxContacts?.takeIf { it > 0 }
         val effectiveUsed = maxOf(existingUsed, body.usedContacts, existingEntity?.usedContacts ?: 0)
+        val resolvedAccountId = boundAccountId ?: existingEntity?.boundAccountId ?: existingProfile?.accountId ?: snapshot.userId
+        val resolvedAccountType = accountType ?: existingProfile?.accountType ?: SubscriptionConstants.ACCOUNT_TYPE_PENDING
+        val resolvedHash = recoverySecretHash ?: existingEntity?.recoverySecretHash ?: existingProfile?.recoverySecretHash
 
         codeDao.upsertCode(
             SubscriptionCodeEntity(
@@ -1759,7 +2640,9 @@ class SubscriptionRepository(
                 boundDeviceModel = snapshot.deviceModel,
                 activatedAt = activatedAt,
                 expiresAt = expiresAt,
-                sourceType = "SERVER_API"
+                sourceType = "SERVER_API",
+                boundAccountId = resolvedAccountId,
+                recoverySecretHash = resolvedHash
             )
         )
         val previousActiveCode = settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
@@ -1780,6 +2663,24 @@ class SubscriptionRepository(
         settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, resolvedCode))
         settingDao.insertSetting(SettingEntity(KEY_SUBSCRIPTION_LOCKED, "0"))
         upsertUserProfile(snapshot, activeCode = resolvedCode)
+        val refreshedProfile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
+        val remainingMins = expiresAt?.let { ((it - now) / 60_000L).coerceAtLeast(0L) } ?: 0L
+        if (refreshedProfile != null) {
+            profileDao.updateAfterEvent(
+                userId = refreshedProfile.userId,
+                accountStatus = SubscriptionConstants.ACCOUNT_STATUS_ACTIVE,
+                currentUserId = snapshot.userId,
+                activeCode = resolvedCode,
+                subscriptionStartedAt = activatedAt,
+                subscriptionExpiresAt = expiresAt,
+                remainingMinutes = remainingMins,
+                restoreCount = refreshedProfile.restoreCount,
+                lastRestoredAt = refreshedProfile.lastRestoredAt,
+                suspendedAt = null,
+                restoreRequestedAt = refreshedProfile.restoreRequestedAt,
+                lastSeenAt = maxOf(refreshedProfile.lastSeenAt, now)
+            )
+        }
 
         return ActiveSubscriptionInfo(
             code = resolvedCode,
@@ -1797,14 +2698,19 @@ class SubscriptionRepository(
             expiresAt = expiresAt,
             boundUserId = boundUser,
             boundIpAddress = auditIp,
-            deviceModel = snapshot.deviceModel
+            deviceModel = snapshot.deviceModel,
+            accountId = resolvedAccountId,
+            accountType = resolvedAccountType,
+            accountStatus = SubscriptionConstants.ACCOUNT_STATUS_ACTIVE,
+            restoreCount = refreshedProfile?.restoreCount ?: 0
         )
     }
 
     private fun SubscriptionCodeEntity.toActiveInfo(
         snapshot: UserNetworkSnapshot? = null,
         currentlySaved: Int = 0,
-        storedSubDeleted: Int = 0
+        storedSubDeleted: Int = 0,
+        profile: UserDeviceProfileEntity? = null
     ): ActiveSubscriptionInfo {
         val tier = resolvePlanTier(
             planType = label,
@@ -1825,11 +2731,15 @@ class SubscriptionRepository(
             usedContacts = usedContacts,
             currentlySavedContacts = currentlySaved,
             deletedContacts = storedSubDeleted,
-            activatedAt = activatedAt ?: System.currentTimeMillis(),
-            expiresAt = expiresAt,
+            activatedAt = profile?.subscriptionStartedAt ?: activatedAt ?: timeProvider.wallClock(),
+            expiresAt = profile?.subscriptionExpiresAt ?: expiresAt,
             boundUserId = boundUserId ?: snapshot?.userId.orEmpty(),
             boundIpAddress = snapshot?.publicIp ?: boundIpAddress.orEmpty(),
-            deviceModel = snapshot?.deviceModel ?: boundDeviceModel.orEmpty()
+            deviceModel = snapshot?.deviceModel ?: boundDeviceModel.orEmpty(),
+            accountId = profile?.accountId ?: boundAccountId,
+            accountType = profile?.accountType ?: SubscriptionConstants.ACCOUNT_TYPE_PENDING,
+            accountStatus = profile?.accountStatus ?: SubscriptionConstants.ACCOUNT_STATUS_ACTIVE,
+            restoreCount = profile?.restoreCount ?: 0
         )
     }
 

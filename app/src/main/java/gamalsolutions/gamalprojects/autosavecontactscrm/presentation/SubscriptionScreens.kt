@@ -75,6 +75,7 @@ fun SubscriptionGateScreen(
     subscriptionViewModel: SubscriptionViewModel,
     canNavigateBack: Boolean = false,
     onNavigateBack: (() -> Unit)? = null,
+    onOpenRecovery: (() -> Unit)? = null,
     onUnlocked: () -> Unit
 ) {
     // Strictly prevent Back button from returning to the app when locked (e.g. after 100 contacts or expired code)
@@ -89,6 +90,8 @@ fun SubscriptionGateScreen(
     val haptic = LocalHapticFeedback.current
 
     val snapshot by subscriptionViewModel.identitySnapshot.collectAsStateWithLifecycle()
+    val currentProfile by subscriptionViewModel.currentProfile.collectAsStateWithLifecycle()
+    val isAccountSuspended by subscriptionViewModel.isAccountSuspended.collectAsStateWithLifecycle()
     val isRefreshing by subscriptionViewModel.isRefreshingIdentity.collectAsStateWithLifecycle()
     val isVerifying by subscriptionViewModel.isVerifying.collectAsStateWithLifecycle()
     val isSubmittingReview by subscriptionViewModel.isSubmittingReview.collectAsStateWithLifecycle()
@@ -103,8 +106,12 @@ fun SubscriptionGateScreen(
     val validActiveSub = activeSubscription?.takeIf {
         !it.isExpired(nowMillis) && !it.isQuotaReached()
     }
+    val needsAccountBinding = currentProfile == null ||
+        currentProfile?.accountType == gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants.ACCOUNT_TYPE_PENDING ||
+        currentProfile?.accountId.isNullOrBlank()
 
     var codeInput by remember { mutableStateOf("") }
+    var accountInput by remember { mutableStateOf("") }
 
     DisposableEffect(canNavigateBack) {
         onDispose {
@@ -121,7 +128,11 @@ fun SubscriptionGateScreen(
     }
 
     val submitAction = {
-        subscriptionViewModel.submitSubscriptionCode(codeInput) {
+        subscriptionViewModel.submitSubscriptionCode(
+            code = codeInput,
+            accountInput = accountInput,
+            requireAccountBinding = needsAccountBinding
+        ) {
             Toast.makeText(
                 context,
                 trText(appLanguage, "تم تفعيل الاشتراك بنجاح!", "Subscription activated successfully!"),
@@ -425,6 +436,109 @@ fun SubscriptionGateScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                 Column(modifier = Modifier.padding(18.dp)) {
+                    if (isAccountSuspended) {
+                        Surface(
+                            color = Color(0xFFF59E0B).copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp)
+                                .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                                .testTag("gate_account_suspended_banner")
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = tr(
+                                        "حسابك موقوف مؤقتاً بانتظار تأكيد الاستعادة من الإدارة عبر واتساب.",
+                                        "Your account is temporarily suspended pending WhatsApp recovery verification."
+                                    ),
+                                    color = Color(0xFFF59E0B),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                                if (onOpenRecovery != null) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    TextButton(
+                                        onClick = onOpenRecovery,
+                                        modifier = Modifier.testTag("gate_suspended_open_recovery_button")
+                                    ) {
+                                        Text(
+                                            text = tr("إرسال رسالة التأكيد / التحقق الآن", "Open Recovery & WhatsApp Support"),
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (needsAccountBinding) {
+                        Text(
+                            text = tr("البريد الإلكتروني أو رقم الهاتف (لحفظ واستعادة الاشتراك)", "Email or Phone Number (Required for Recovery)"),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = accountInput,
+                            onValueChange = {
+                                accountInput = it
+                                if (gateError != null) subscriptionViewModel.clearGateError()
+                            },
+                            placeholder = {
+                                Text(
+                                    text = "name@example.com / 9677XXXXXXXX",
+                                    fontSize = 12.sp,
+                                    style = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr)
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.AlternateEmail,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            },
+                            singleLine = true,
+                            textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr),
+                            keyboardOptions = KeyboardOptions(
+                                imeAction = ImeAction.Next
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("activation_account_input")
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                    } else if (!currentProfile?.accountId.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Filled.VerifiedUser, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = tr(
+                                        "مربوط بالحساب: ${currentProfile?.accountId}",
+                                        "Bound account: ${currentProfile?.accountId}"
+                                    ),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+
                     Text(
                         text = tr("كود الاشتراك", "Subscription Code"),
                         fontWeight = FontWeight.Bold,
@@ -613,6 +727,25 @@ fun SubscriptionGateScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = tr("طلب مراجعة وتفعيل الاشتراك", "Request Review & Activation"),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    if (onOpenRecovery != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        TextButton(
+                            onClick = onOpenRecovery,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("gate_open_recovery_button")
+                        ) {
+                            Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = tr("استعادة الحساب (لدي رمز RCV)", "Recover Account (Have RCV Secret)"),
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold
                             )

@@ -8,6 +8,7 @@ import androidx.test.core.app.ApplicationProvider
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.AppDatabase
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.SettingEntity
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.SubscriptionCodeEntity
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.TimeProvider
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserIdentityManager
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserNetworkSnapshot
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.ClientSyncBatchRequest
@@ -49,6 +50,10 @@ class NetworkSeparationAndMigrationTest {
             .edit()
             .clear()
             .commit()
+        context.getSharedPreferences("clock_guard_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()
@@ -63,10 +68,16 @@ class NetworkSeparationAndMigrationTest {
     fun `switching wifi to mobile data to vpn keeps same userId active code and single device profile row with 1-min debounce`() = runTest {
         Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_roaming_001")
         val userId = UserIdentityManager.getStableUserId(context)
-        val futureExpiry = System.currentTimeMillis() + 30L * 86_400_000L
+        var simNow = System.currentTimeMillis()
+        var simElapsed = 10_000L
+        val simClock = object : TimeProvider {
+            override fun wallClock(): Long = simNow
+            override fun elapsedRealtime(): Long = simElapsed
+        }
+        val futureExpiry = simNow + 30L * 86_400_000L
 
         val api = stubSuccessApi(code = "ROAM-VIP-30", expiresAt = futureExpiry)
-        val repo = SubscriptionRepository(db, apiServiceOverride = api)
+        val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = simClock)
 
         val activation = repo.activateSubscriptionCode(context, "ROAM-VIP-30")
         assertTrue(activation is ActivationResult.Success)
@@ -74,7 +85,9 @@ class NetworkSeparationAndMigrationTest {
         assertEquals(1, initialEventCount)
 
         // Advance past the initial 1-minute debounce window chronologically
-        val t0 = System.currentTimeMillis() + 120_000L
+        simNow += 120_000L
+        simElapsed += 120_000L
+        val t0 = simNow
         val wifiSnapshot = UserNetworkSnapshot(
             userId = userId,
             androidId = "hw_roaming_001",
@@ -95,14 +108,16 @@ class NetworkSeparationAndMigrationTest {
         assertFalse(UserIdentityManager.recordNetworkEventIfChanged(context, db, churnSnapshot, nowMillis = t0 + 15_000L))
 
         // Switch to Mobile Data after 61s -> new network event recorded, single profile row, code still active
+        simNow = t0 + 61_000L
+        simElapsed += 61_000L
         val mobileSnapshot = wifiSnapshot.copy(
             publicIp = "105.12.34.56",
             localIp = "10.10.2.4",
             networkType = "بيانات الهاتف",
-            capturedAt = t0 + 61_000L
+            capturedAt = simNow
         )
         UserIdentityManager.upsertIdentityProfileOnly(db, mobileSnapshot)
-        assertTrue(UserIdentityManager.recordNetworkEventIfChanged(context, db, mobileSnapshot, nowMillis = t0 + 61_000L))
+        assertTrue(UserIdentityManager.recordNetworkEventIfChanged(context, db, mobileSnapshot, nowMillis = simNow))
         // Repeating identical network snapshot after >60s must not insert
         assertFalse(UserIdentityManager.recordNetworkEventIfChanged(context, db, mobileSnapshot, nowMillis = t0 + 125_000L))
 
@@ -113,14 +128,16 @@ class NetworkSeparationAndMigrationTest {
         assertEquals(userId, quickMobile.activeInfo!!.boundUserId)
 
         // Switch to VPN after another 65s -> new network event recorded, still single profile row & active code
+        simNow = t0 + 190_000L
+        simElapsed += 129_000L
         val vpnSnapshot = mobileSnapshot.copy(
             publicIp = "198.51.100.77",
             localIp = "10.8.0.2",
             networkType = "VPN",
-            capturedAt = t0 + 190_000L
+            capturedAt = simNow
         )
         UserIdentityManager.upsertIdentityProfileOnly(db, vpnSnapshot)
-        assertTrue(UserIdentityManager.recordNetworkEventIfChanged(context, db, vpnSnapshot, nowMillis = t0 + 190_000L))
+        assertTrue(UserIdentityManager.recordNetworkEventIfChanged(context, db, vpnSnapshot, nowMillis = simNow))
 
         val verifyVpn = repo.verifyCurrentSession(context)
         assertTrue(verifyVpn.isAllowed)
@@ -264,8 +281,8 @@ class NetworkSeparationAndMigrationTest {
     }
 
     @Test
-    fun `migration from db version 3 to 4 preserves all data and migrates latest IP per user`() = runTest {
-        val dbName = "migration_v3_to_v4_test.db"
+    fun `migration from db version 3 to 5 preserves all data migrates network IP and backfills account identity`() = runTest {
+        val dbName = "migration_v3_to_v5_test.db"
         val dbFile = context.getDatabasePath(dbName)
         dbFile.parentFile?.mkdirs()
         if (dbFile.exists()) dbFile.delete()
@@ -394,9 +411,14 @@ class NetworkSeparationAndMigrationTest {
             sqlite.close()
         }
 
-        // Open with Room v4 + MIGRATION_3_4 (Room automatically validates full schema integrity)
+        // Open with Room v5 + full migration chain (Room validates complete v5 schema integrity)
         val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4)
+            .addMigrations(
+                AppDatabase.MIGRATION_1_2,
+                AppDatabase.MIGRATION_2_3,
+                AppDatabase.MIGRATION_3_4,
+                AppDatabase.MIGRATION_4_5
+            )
             .allowMainThreadQueries()
             .build()
         try {
@@ -407,6 +429,7 @@ class NetworkSeparationAndMigrationTest {
             val code = migratedDb.subscriptionCodeDao().getCode("MIG-CODE-1")
             assertNotNull(code)
             assertEquals("USR-111", code!!.boundUserId)
+            assertEquals("USR-111", code.boundAccountId)
             assertEquals(12, code.usedContacts)
 
             val profiles = migratedDb.userDeviceProfileDao().getAllProfilesSync()
@@ -414,6 +437,10 @@ class NetworkSeparationAndMigrationTest {
             val p1 = migratedDb.userDeviceProfileDao().getProfile("USR-111")
             assertNotNull(p1)
             assertEquals("MIG-CODE-1", p1!!.activeCode)
+            assertEquals("USR-111", p1.currentUserId)
+            assertEquals("USR-111", p1.accountId)
+            assertEquals("pending", p1.accountType)
+            assertEquals("active", p1.accountStatus)
 
             val event1 = migratedDb.userNetworkEventDao().getLatest("USR-111")
             assertNotNull(event1)
@@ -428,8 +455,8 @@ class NetworkSeparationAndMigrationTest {
             assertEquals(6000L, event2.recordedAt)
 
             val auditLogs = migratedDb.subscriptionAuditLogDao().getRecentLogsSync()
-            assertEquals(1, auditLogs.size)
-            assertEquals("Old log preserved", auditLogs.single().message)
+            assertTrue(auditLogs.any { it.message == "Old log preserved" })
+            assertTrue(auditLogs.any { it.eventType == "CODE_ACTIVATED" && it.codeEntered == "MIG-CODE-1" })
         } finally {
             migratedDb.close()
             dbFile.delete()

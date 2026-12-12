@@ -18,7 +18,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         UserNetworkEventEntity::class,
         SubscriptionAuditLogEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -173,15 +173,116 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1. Add account-binding and recovery columns to user_device_profiles_table
+                db.execSQL("ALTER TABLE `user_device_profiles_table` ADD COLUMN `accountId` TEXT")
+                db.execSQL("ALTER TABLE `user_device_profiles_table` ADD COLUMN `accountType` TEXT NOT NULL DEFAULT 'pending'")
+                db.execSQL("ALTER TABLE `user_device_profiles_table` ADD COLUMN `recoverySecretHash` TEXT")
+                db.execSQL("ALTER TABLE `user_device_profiles_table` ADD COLUMN `accountStatus` TEXT NOT NULL DEFAULT 'active'")
+                db.execSQL("ALTER TABLE `user_device_profiles_table` ADD COLUMN `currentUserId` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `user_device_profiles_table` ADD COLUMN `subscriptionStartedAt` INTEGER")
+                db.execSQL("ALTER TABLE `user_device_profiles_table` ADD COLUMN `subscriptionExpiresAt` INTEGER")
+                db.execSQL("ALTER TABLE `user_device_profiles_table` ADD COLUMN `remainingMinutes` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `user_device_profiles_table` ADD COLUMN `restoreCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `user_device_profiles_table` ADD COLUMN `lastRestoredAt` INTEGER")
+                db.execSQL("ALTER TABLE `user_device_profiles_table` ADD COLUMN `suspendedAt` INTEGER")
+                db.execSQL("ALTER TABLE `user_device_profiles_table` ADD COLUMN `restoreRequestedAt` INTEGER")
+
+                // 2. Add account & event columns to subscription_audit_logs_table
+                db.execSQL("ALTER TABLE `subscription_audit_logs_table` ADD COLUMN `accountId` TEXT")
+                db.execSQL("ALTER TABLE `subscription_audit_logs_table` ADD COLUMN `eventType` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `subscription_audit_logs_table` ADD COLUMN `metadataJson` TEXT")
+
+                // 3. Add account & recovery hash columns to subscription_codes_table
+                db.execSQL("ALTER TABLE `subscription_codes_table` ADD COLUMN `boundAccountId` TEXT")
+                db.execSQL("ALTER TABLE `subscription_codes_table` ADD COLUMN `recoverySecretHash` TEXT")
+
+                // 4. Backfill existing profiles seamlessly without data loss
+                db.execSQL("UPDATE `user_device_profiles_table` SET `currentUserId` = `userId`")
+                db.execSQL("UPDATE `user_device_profiles_table` SET `accountId` = `userId`, `accountType` = 'pending'")
+                db.execSQL(
+                    """
+                    UPDATE `user_device_profiles_table`
+                    SET `subscriptionStartedAt` = (
+                            SELECT `activatedAt` FROM `subscription_codes_table`
+                            WHERE `subscription_codes_table`.`code` = `user_device_profiles_table`.`activeCode`
+                            LIMIT 1
+                        ),
+                        `subscriptionExpiresAt` = (
+                            SELECT `expiresAt` FROM `subscription_codes_table`
+                            WHERE `subscription_codes_table`.`code` = `user_device_profiles_table`.`activeCode`
+                            LIMIT 1
+                        )
+                    WHERE `activeCode` IS NOT NULL AND `activeCode` != ''
+                    """.trimIndent()
+                )
+
+                // Backfill boundAccountId on pre-existing activated codes
+                db.execSQL(
+                    """
+                    UPDATE `subscription_codes_table`
+                    SET `boundAccountId` = `boundUserId`
+                    WHERE `boundAccountId` IS NULL AND `boundUserId` IS NOT NULL AND `boundUserId` != ''
+                    """.trimIndent()
+                )
+
+                // Backfill accountId/eventType on pre-existing audit logs
+                db.execSQL(
+                    """
+                    UPDATE `subscription_audit_logs_table`
+                    SET `accountId` = `userId`,
+                        `eventType` = CASE WHEN `eventType` = '' THEN `status` ELSE `eventType` END
+                    WHERE `accountId` IS NULL
+                    """.trimIndent()
+                )
+
+                // 5. Copy activated subscription codes into subscription_audit_logs_table as initial CODE_ACTIVATED events
+                db.execSQL(
+                    """
+                    INSERT INTO `subscription_audit_logs_table` (
+                        `codeEntered`, `userId`, `ipAddress`, `deviceModel`, `status`, `message`, `timestamp`,
+                        `accountId`, `eventType`, `metadataJson`
+                    )
+                    SELECT
+                        c.`code`,
+                        COALESCE(NULLIF(c.`boundUserId`, ''), 'LEGACY'),
+                        COALESCE(c.`boundIpAddress`, ''),
+                        COALESCE(c.`boundDeviceModel`, ''),
+                        'CODE_ACTIVATED',
+                        'ترحيل اشتراك مفعل سابقاً إلى سجل الأحداث',
+                        COALESCE(c.`activatedAt`, c.`createdAt`),
+                        COALESCE(NULLIF(c.`boundAccountId`, ''), NULLIF(c.`boundUserId`, ''), 'LEGACY'),
+                        'CODE_ACTIVATED',
+                        NULL
+                    FROM `subscription_codes_table` c
+                    WHERE c.`isSubscribed` = 1 AND c.`activatedAt` IS NOT NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM `subscription_audit_logs_table` l
+                          WHERE l.`codeEntered` = c.`code` AND l.`eventType` = 'CODE_ACTIVATED'
+                      )
+                    """.trimIndent()
+                )
+
+                // 6. Create required indices matching Entity annotations
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_user_device_profiles_table_accountId` ON `user_device_profiles_table` (`accountId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_user_device_profiles_table_currentUserId` ON `user_device_profiles_table` (`currentUserId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_user_device_profiles_table_recoverySecretHash` ON `user_device_profiles_table` (`recoverySecretHash`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_subscription_audit_logs_table_accountId` ON `subscription_audit_logs_table` (`accountId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_subscription_audit_logs_table_eventType` ON `subscription_audit_logs_table` (`eventType`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_subscription_codes_table_boundAccountId` ON `subscription_codes_table` (`boundAccountId`)")
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
+                DatabaseBackupHelper.backupPreUpgradeIfNeeded(context.applicationContext)
                 val instance = Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
-                    "autosave_contacts_crm_db"
+                    DatabaseBackupHelper.DB_NAME
                 )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
-                .fallbackToDestructiveMigration()
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .build()
                 INSTANCE = instance
                 instance

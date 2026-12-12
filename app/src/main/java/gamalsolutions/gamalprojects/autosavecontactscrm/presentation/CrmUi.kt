@@ -99,11 +99,16 @@ fun AutoSaveCrmApp(
             },
             content = {
                 val currentScreen by viewModel.currentScreen.collectAsStateWithLifecycle()
+                val pendingRecoverySecret by subscriptionViewModel.pendingRecoverySecretDialog.collectAsStateWithLifecycle()
+                val needsMigrationPrompt by subscriptionViewModel.needsAccountMigrationPrompt.collectAsStateWithLifecycle()
+                val isSubmittingMigration by subscriptionViewModel.isSubmittingMigration.collectAsStateWithLifecycle()
+                val migrationError by subscriptionViewModel.migrationError.collectAsStateWithLifecycle()
 
                 // Auto-lock immediately if 100 free contacts are reached or subscription expires/is revoked
                 LaunchedEffect(hasAppAccess, currentScreen) {
                     if (currentScreen != Screen.SPLASH &&
                         currentScreen != Screen.SUBSCRIPTION_GATE &&
+                        currentScreen != Screen.ACCOUNT_RECOVERY &&
                         !hasAppAccess
                     ) {
                         viewModel.stopMonitoring()
@@ -134,11 +139,46 @@ fun AutoSaveCrmApp(
                                     viewModel.navigateTo(Screen.DASHBOARD)
                                 }
                             },
+                            onOpenRecovery = {
+                                viewModel.navigateTo(Screen.ACCOUNT_RECOVERY)
+                            },
                             onUnlocked = {
                                 viewModel.navigateTo(Screen.DASHBOARD)
                                 viewModel.tryStartMonitoringAutomatically()
                             }
                         )
+                    }
+                    Screen.ACCOUNT_RECOVERY if !hasAppAccess -> {
+                        Scaffold(
+                            topBar = {
+                                CenterAlignedTopAppBar(
+                                    title = {
+                                        Text(
+                                            text = tr("استعادة الحساب", "Recover Account"),
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 18.sp
+                                        )
+                                    }
+                                )
+                            }
+                        ) { innerPadding ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(innerPadding)
+                                    .background(MaterialTheme.colorScheme.background)
+                            ) {
+                                AccountRecoveryScreen(
+                                    subscriptionViewModel = subscriptionViewModel,
+                                    canNavigateBack = true,
+                                    onBack = { viewModel.navigateTo(Screen.SUBSCRIPTION_GATE) },
+                                    onReactivated = {
+                                        viewModel.navigateTo(Screen.DASHBOARD)
+                                        viewModel.tryStartMonitoringAutomatically()
+                                    }
+                                )
+                            }
+                        }
                     }
                     else -> {
                         AppNavigationDrawer(
@@ -147,6 +187,22 @@ fun AutoSaveCrmApp(
                             currentScreen = currentScreen
                         )
                     }
+                }
+
+                if (pendingRecoverySecret != null) {
+                    RecoverySecretOneTimeDialog(
+                        secret = pendingRecoverySecret.orEmpty(),
+                        onConfirmSaved = { subscriptionViewModel.confirmRecoverySecretSaved() }
+                    )
+                } else if (needsMigrationPrompt &&
+                    currentScreen != Screen.SPLASH &&
+                    currentScreen != Screen.ACCOUNT_RECOVERY
+                ) {
+                    ExistingAccountMigrationDialog(
+                        errorMessage = migrationError,
+                        isSubmitting = isSubmittingMigration,
+                        onSubmit = { input -> subscriptionViewModel.submitExistingUserMigration(input) }
+                    )
                 }
             }
         )
@@ -400,6 +456,28 @@ fun AppNavigationDrawer(
                 )
 
                 DrawerMenuItem(
+                    label = tr("تفاصيل اشتراكي", "My Subscription Details"),
+                    testTag = "menu_item_subscription_details",
+                    icon = Icons.Filled.ReceiptLong,
+                    isSelected = currentScreen == Screen.SUBSCRIPTION_DETAILS,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        viewModel.navigateTo(Screen.SUBSCRIPTION_DETAILS)
+                    }
+                )
+
+                DrawerMenuItem(
+                    label = tr("استعادة الحساب", "Recover Account"),
+                    testTag = "menu_item_account_recovery",
+                    icon = Icons.Filled.Restore,
+                    isSelected = currentScreen == Screen.ACCOUNT_RECOVERY,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        viewModel.navigateTo(Screen.ACCOUNT_RECOVERY)
+                    }
+                )
+
+                DrawerMenuItem(
                     label = if (isCurrentlySubscribed) {
                         tr("حالة الاشتراك (مشترك بالفعل)", "Subscription Status (Active)")
                     } else {
@@ -483,6 +561,8 @@ fun AppNavigationDrawer(
                                 Screen.EXPORT -> tr("تصدير ومشاركة الجهات", "Export & Share")
                                 Screen.PERMISSIONS -> tr("إدارة الصلاحيات", "Permissions")
                                 Screen.SETTINGS -> tr("الإعدادات", "Settings")
+                                Screen.SUBSCRIPTION_DETAILS -> tr("تفاصيل اشتراكي", "Subscription Details")
+                                Screen.ACCOUNT_RECOVERY -> tr("استعادة الحساب", "Account Recovery")
                                 else -> ""
                             },
                             fontWeight = FontWeight.Bold,
@@ -556,6 +636,17 @@ fun AppNavigationDrawer(
                     Screen.EXPORT -> ExportScreen(viewModel)
                     Screen.PERMISSIONS -> PermissionsScreen(viewModel)
                     Screen.SETTINGS -> SettingsScreen(viewModel, subscriptionViewModel)
+                    Screen.SUBSCRIPTION_DETAILS -> SubscriptionDetailsScreen(
+                        subscriptionViewModel = subscriptionViewModel,
+                        onOpenRecovery = { viewModel.navigateTo(Screen.ACCOUNT_RECOVERY) },
+                        onNavigateBack = { viewModel.navigateTo(Screen.DASHBOARD) }
+                    )
+                    Screen.ACCOUNT_RECOVERY -> AccountRecoveryScreen(
+                        subscriptionViewModel = subscriptionViewModel,
+                        canNavigateBack = true,
+                        onBack = { viewModel.navigateTo(Screen.SETTINGS) },
+                        onReactivated = { viewModel.navigateTo(Screen.DASHBOARD) }
+                    )
                     else -> {}
                 }
             }
@@ -2076,6 +2167,82 @@ fun SettingsScreen(
                         })
                     }
                 )
+            }
+        }
+
+        // Subscription Details & Account Recovery Quick Access Card
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Security,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("إدارة الحساب واستعادة الاشتراك", "Subscription & Account Recovery"),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "عرض سجل الاشتراك والتواريخ أو استعادة الاشتراك برمز الاستعادة RCV.",
+                                    "View subscription timeline or restore ownership using your RCV secret."
+                                ),
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = { viewModel.navigateTo(Screen.SUBSCRIPTION_DETAILS) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_subscription_details_button")
+                        ) {
+                            Icon(Icons.Default.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(tr("تفاصيل اشتراكي", "My Subscription"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+
+                        OutlinedButton(
+                            onClick = { viewModel.navigateTo(Screen.ACCOUNT_RECOVERY) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_account_recovery_button")
+                        ) {
+                            Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(tr("استعادة الحساب", "Recover Account"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
             }
         }
 

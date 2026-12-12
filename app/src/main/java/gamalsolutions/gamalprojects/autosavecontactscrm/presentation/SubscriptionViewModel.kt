@@ -9,28 +9,42 @@ import android.net.NetworkRequest
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.AppDatabase
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.DatabaseBackupHelper
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.SubscriptionAuditLogEntity
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.UserDeviceProfileEntity
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserIdentityManager
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserNetworkSnapshot
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ActivationResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ActiveSubscriptionInfo
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.DbConnectionStatus
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.FreeAccessState
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.MigrationBindingResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ReactivationResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RestoreAccountResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ReviewRequestResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.SubscriptionRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class SubscriptionViewModel(application: Application) : AndroidViewModel(application) {
 
     private val db = AppDatabase.getDatabase(application)
@@ -69,17 +83,73 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
 
     private val _isExplicitlyLocked = MutableStateFlow(false)
 
-    val hasAppAccess: StateFlow<Boolean> = combine(
-        _activeSubscription,
-        _freeAccessState
-    ) { active, free ->
-        val now = System.currentTimeMillis()
-        val validActive = active != null && !active.isExpired(now) && !active.isQuotaReached()
-        validActive || !free.isExhausted
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, true)
-
     private val _nowMillis = MutableStateFlow(System.currentTimeMillis())
     val nowMillis: StateFlow<Long> = _nowMillis.asStateFlow()
+
+    val currentProfile: StateFlow<UserDeviceProfileEntity?> = _identitySnapshot
+        .map { it.userId }
+        .distinctUntilChanged()
+        .flatMapLatest { uid -> repo.observeProfileForUser(uid) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val auditHistory: StateFlow<List<SubscriptionAuditLogEntity>> = combine(
+        currentProfile,
+        _identitySnapshot
+    ) { prof, snap ->
+        (prof?.accountId?.takeIf { it.isNotBlank() } ?: snap.userId) to snap.userId
+    }
+        .distinctUntilChanged()
+        .flatMapLatest { (acctId, uid) ->
+            repo.observeAccountAuditHistory(accountId = acctId, userId = uid, limit = 20)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val isAccountSuspended: StateFlow<Boolean> = currentProfile
+        .map { it?.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_SUSPENDED }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    val needsAccountMigrationPrompt: StateFlow<Boolean> = combine(
+        currentProfile,
+        _activeSubscription
+    ) { prof, activeSub ->
+        prof != null &&
+            prof.accountType == SubscriptionConstants.ACCOUNT_TYPE_PENDING &&
+            prof.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_ACTIVE &&
+            (!prof.activeCode.isNullOrBlank() || prof.subscriptionExpiresAt != null || activeSub != null)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    private val _pendingRecoverySecretDialog = MutableStateFlow<String?>(null)
+    val pendingRecoverySecretDialog: StateFlow<String?> = _pendingRecoverySecretDialog.asStateFlow()
+    private var pendingAfterSecretConfirmed: (() -> Unit)? = null
+
+    private val _isRestoringAccount = MutableStateFlow(false)
+    val isRestoringAccount: StateFlow<Boolean> = _isRestoringAccount.asStateFlow()
+
+    private val _restoreResult = MutableStateFlow<RestoreAccountResult?>(null)
+    val restoreResult: StateFlow<RestoreAccountResult?> = _restoreResult.asStateFlow()
+
+    private val _isSubmittingMigration = MutableStateFlow(false)
+    val isSubmittingMigration: StateFlow<Boolean> = _isSubmittingMigration.asStateFlow()
+
+    private val _migrationError = MutableStateFlow<String?>(null)
+    val migrationError: StateFlow<String?> = _migrationError.asStateFlow()
+
+    val hasAppAccess: StateFlow<Boolean> = combine(
+        _activeSubscription,
+        _freeAccessState,
+        currentProfile,
+        _nowMillis
+    ) { active, free, prof, now ->
+        val suspended = prof?.accountStatus == SubscriptionConstants.ACCOUNT_STATUS_SUSPENDED
+        val clockTampered = prof != null &&
+            now < (prof.lastSeenAt - SubscriptionConstants.CLOCK_TAMPER_TOLERANCE_MS)
+        if (suspended || clockTampered) {
+            false
+        } else {
+            val validActive = active != null && !active.isExpired(now) && !active.isQuotaReached()
+            validActive || !free.isExhausted
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, true)
 
     private val _initialSyncCompleted = MutableStateFlow(false)
 
@@ -157,6 +227,8 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
                 if (current != null && current.isExpired(now)) {
                     _activeSubscription.value = null
                     val freeExhausted = _freeAccessState.value.isExhausted
+                    val uid = _identitySnapshot.value.userId
+                    repo.isSubscriptionActive(uid, getApplication(), now)
                     if (freeExhausted) {
                         _isExplicitlyLocked.value = true
                         _isConnectionError.value = false
@@ -249,13 +321,16 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
                 _dbConnectionStatus.value = outcome.dbStatus
                 _isExplicitlyLocked.value =
                     !outcome.isAllowed && outcome.activeInfo == null && outcome.freeAccessState.isExhausted
-                if (outcome.activeInfo != null) {
+                if (!outcome.isAllowed && !outcome.errorMessage.isNullOrBlank()) {
+                    _gateError.value = outcome.errorMessage
+                    _isConnectionError.value = outcome.isConnectionError
+                } else if (outcome.activeInfo != null) {
                     _gateError.value = null
                     _isConnectionError.value = false
                     onAutoUnlocked?.invoke()
                 } else if (outcome.isAllowed && !outcome.freeAccessState.isExhausted) {
                     val currentErr = _gateError.value.orEmpty()
-                    if (currentErr.contains("انته") || currentErr.contains("الحد المجاني") || currentErr.contains("الحد الأقصى")) {
+                    if (currentErr.contains("انته") || currentErr.contains("الحد المجاني") || currentErr.contains("الحد الأقصى") || currentErr.contains("موقوف")) {
                         _gateError.value = null
                         _isConnectionError.value = false
                     }
@@ -309,7 +384,12 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun submitSubscriptionCode(code: String, onUnlocked: () -> Unit) {
+    fun submitSubscriptionCode(
+        code: String,
+        accountInput: String = "",
+        requireAccountBinding: Boolean = true,
+        onUnlocked: () -> Unit
+    ) {
         val currentActive = _activeSubscription.value
         val now = System.currentTimeMillis()
         if (currentActive != null && !currentActive.isExpired(now) && !currentActive.isQuotaReached()) {
@@ -322,7 +402,13 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
             _reviewNotice.value = null
             _isConnectionError.value = false
             try {
-                when (val result = repo.activateSubscriptionCode(getApplication(), code)) {
+                val result = repo.activateSubscriptionCode(
+                    context = getApplication(),
+                    rawCode = code,
+                    rawAccountInput = accountInput.trim().takeIf { it.isNotBlank() },
+                    requireAccountBinding = requireAccountBinding
+                )
+                when (result) {
                     is ActivationResult.Success -> {
                         _identitySnapshot.value = result.snapshot
                         _activeSubscription.value = result.info
@@ -333,7 +419,12 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
                             _dbConnectionStatus.value = DbConnectionStatus.Connected("متصل")
                         }
                         repo.syncAllClientsToDatabase(getApplication())
-                        onUnlocked()
+                        if (!result.generatedRecoverySecret.isNullOrBlank()) {
+                            pendingAfterSecretConfirmed = onUnlocked
+                            _pendingRecoverySecretDialog.value = result.generatedRecoverySecret
+                        } else {
+                            onUnlocked()
+                        }
                     }
                     is ActivationResult.Failure -> {
                         _identitySnapshot.value = UserIdentityManager.getCachedSnapshot(getApplication())
@@ -349,6 +440,90 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
             } finally {
                 _isVerifying.value = false
             }
+        }
+    }
+
+    fun confirmRecoverySecretSaved() {
+        _pendingRecoverySecretDialog.value = null
+        val pending = pendingAfterSecretConfirmed
+        pendingAfterSecretConfirmed = null
+        pending?.invoke()
+    }
+
+    fun submitExistingUserMigration(accountInput: String) {
+        viewModelScope.launch {
+            _isSubmittingMigration.value = true
+            _migrationError.value = null
+            try {
+                when (val result = repo.completeExistingUserMigration(getApplication(), accountInput)) {
+                    is MigrationBindingResult.Success -> {
+                        _migrationError.value = null
+                        _pendingRecoverySecretDialog.value = result.generatedRecoverySecret
+                    }
+                    is MigrationBindingResult.Failed -> {
+                        _migrationError.value = result.reason
+                    }
+                }
+            } finally {
+                _isSubmittingMigration.value = false
+            }
+        }
+    }
+
+    fun restoreAccountBySecret(secret: String) {
+        viewModelScope.launch {
+            _isRestoringAccount.value = true
+            try {
+                val result = repo.restoreAccountBySecret(getApplication(), secret)
+                _restoreResult.value = result
+                val quick = repo.checkLocalAccessQuick(getApplication())
+                _activeSubscription.value = quick.activeInfo
+                _freeAccessState.value = quick.freeAccessState
+                if (!quick.isAllowed) {
+                    _gateError.value = quick.errorMessage
+                }
+            } finally {
+                _isRestoringAccount.value = false
+            }
+        }
+    }
+
+    fun clearRestoreResult() {
+        _restoreResult.value = null
+    }
+
+    fun adminReactivateCurrentAccount(
+        accountIdOrUserId: String? = null,
+        onResult: (ReactivationResult) -> Unit
+    ) {
+        viewModelScope.launch {
+            _isVerifying.value = true
+            try {
+                val targetKey = accountIdOrUserId?.takeIf { it.isNotBlank() }
+                    ?: currentProfile.value?.accountId
+                    ?: _identitySnapshot.value.userId
+                val res = repo.reactivateAccount(getApplication(), targetKey, reactivatedBy = "ADMIN")
+                if (res is ReactivationResult.Success) {
+                    val quick = repo.checkLocalAccessQuick(getApplication())
+                    _activeSubscription.value = quick.activeInfo
+                    _freeAccessState.value = quick.freeAccessState
+                    _gateError.value = null
+                    _isConnectionError.value = false
+                    _restoreResult.value = null
+                }
+                onResult(res)
+            } finally {
+                _isVerifying.value = false
+            }
+        }
+    }
+
+    fun backupDatabaseNow(onResult: (List<String>) -> Unit) {
+        viewModelScope.launch {
+            val backup = withContext(Dispatchers.IO) {
+                DatabaseBackupHelper.backupDatabaseFiles(getApplication(), tag = "manual")
+            }
+            onResult(backup.copiedFiles.map { it.absolutePath })
         }
     }
 
@@ -378,5 +553,5 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
             }
         }
     }
-
 }
+

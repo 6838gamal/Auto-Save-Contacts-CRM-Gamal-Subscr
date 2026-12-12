@@ -554,7 +554,9 @@ enum class Screen {
     LOGS,
     EXPORT,
     PERMISSIONS,
-    SETTINGS
+    SETTINGS,
+    SUBSCRIPTION_DETAILS,
+    ACCOUNT_RECOVERY
 }
 
 internal fun matchesContactFilter(contact: Contact, filter: String): Boolean {

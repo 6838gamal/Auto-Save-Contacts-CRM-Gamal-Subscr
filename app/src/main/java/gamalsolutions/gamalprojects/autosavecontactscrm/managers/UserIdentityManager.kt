@@ -189,7 +189,10 @@ object UserIdentityManager {
         }
     }
 
-    fun getCachedSnapshot(context: Context): UserNetworkSnapshot {
+    fun getCachedSnapshot(
+        context: Context,
+        nowMillis: Long = System.currentTimeMillis()
+    ): UserNetworkSnapshot {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val localIp = getLocalIpAddress()
         val cachedIp = prefs.getString(KEY_LAST_PUBLIC_IP, null)?.takeIf { it.isNotBlank() } ?: localIp
@@ -203,13 +206,15 @@ object UserIdentityManager {
             locationInfo = cachedLoc,
             deviceModel = getDeviceModel(),
             osVersion = getOsVersion(),
-            networkType = getNetworkType(context)
+            networkType = getNetworkType(context),
+            capturedAt = nowMillis
         )
     }
 
     /**
      * Upserts strictly stable device identity in `user_device_profiles_table` without
-     * storing volatile network fields (network events live in `user_network_events`).
+     * storing volatile network fields (network events live in `user_network_events`),
+     * preserving existing account binding, recovery hash, subscription status, and restore metrics.
      */
     suspend fun upsertIdentityProfileOnly(
         db: AppDatabase,
@@ -236,6 +241,12 @@ object UserIdentityManager {
                 historySet.add(normalizedNewCode)
             }
             val now = snapshot.capturedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
+            // Guard monotonic lastSeenAt against backward clock tampering
+            val safeLastSeen = if (existing != null && now < existing.lastSeenAt) {
+                existing.lastSeenAt
+            } else {
+                now
+            }
             val profile = UserDeviceProfileEntity(
                 userId = snapshot.userId,
                 androidId = snapshot.androidId,
@@ -245,7 +256,19 @@ object UserIdentityManager {
                 activeCode = resolvedActiveCode,
                 redeemedCodesHistory = historySet.joinToString(","),
                 firstSeenAt = existing?.firstSeenAt ?: now,
-                lastSeenAt = now
+                lastSeenAt = safeLastSeen,
+                accountId = existing?.accountId ?: snapshot.userId,
+                accountType = existing?.accountType ?: SubscriptionConstants.ACCOUNT_TYPE_PENDING,
+                recoverySecretHash = existing?.recoverySecretHash,
+                accountStatus = existing?.accountStatus ?: SubscriptionConstants.ACCOUNT_STATUS_ACTIVE,
+                currentUserId = existing?.currentUserId?.ifBlank { snapshot.userId } ?: snapshot.userId,
+                subscriptionStartedAt = existing?.subscriptionStartedAt,
+                subscriptionExpiresAt = existing?.subscriptionExpiresAt,
+                remainingMinutes = existing?.remainingMinutes ?: 0L,
+                restoreCount = existing?.restoreCount ?: 0,
+                lastRestoredAt = existing?.lastRestoredAt,
+                suspendedAt = existing?.suspendedAt,
+                restoreRequestedAt = existing?.restoreRequestedAt
             )
             profileDao.upsertProfile(profile)
         }
@@ -254,7 +277,8 @@ object UserIdentityManager {
     /**
      * Records a network event in `user_network_events` only if the network attributes
      * changed relative to the latest event AND outside the 1-minute debounce window
-     * (never inserting duplicate churn within the same minute).
+     * (never inserting duplicate churn within the same minute), while rate-limiting
+     * `NETWORK_CHANGED` audit entries to at most once per hour.
      */
     suspend fun recordNetworkEventIfChanged(context: Context): Boolean {
         return recordNetworkEventIfChanged(
@@ -296,6 +320,27 @@ object UserIdentityManager {
                     recordedAt = nowMillis
                 )
             )
+            if (latest != null) {
+                val auditDao = db.subscriptionAuditLogDao()
+                val lastAudit = auditDao.getLatestByEventTypeForUser(snapshot.userId, "NETWORK_CHANGED")
+                if (lastAudit == null || abs(nowMillis - lastAudit.timestamp) >= SubscriptionConstants.NETWORK_EVENT_RATE_LIMIT_MS) {
+                    val profile = db.userDeviceProfileDao().findByCurrentOrOriginalUserId(snapshot.userId)
+                    auditDao.insertLog(
+                        gamalsolutions.gamalprojects.autosavecontactscrm.database.SubscriptionAuditLogEntity(
+                            codeEntered = profile?.activeCode.orEmpty(),
+                            userId = snapshot.userId,
+                            ipAddress = snapshot.publicIp,
+                            deviceModel = snapshot.deviceModel,
+                            status = "NETWORK_CHANGED",
+                            message = "تغير اتصال الشبكة (${snapshot.networkType})",
+                            timestamp = nowMillis,
+                            accountId = profile?.accountId ?: snapshot.userId,
+                            eventType = "NETWORK_CHANGED",
+                            metadataJson = "{\"network_type\":\"${snapshot.networkType}\",\"public_ip\":\"${snapshot.publicIp}\"}"
+                        )
+                    )
+                }
+            }
             true
         }
     }
@@ -317,7 +362,8 @@ object UserIdentityManager {
     suspend fun fetchPublicNetworkInfo(
         context: Context,
         db: AppDatabase?,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        nowMillis: Long = System.currentTimeMillis()
     ): UserNetworkSnapshot = withContext(Dispatchers.IO) {
         val userId = getStableUserId(context)
         val androidId = getAndroidId(context)
@@ -327,7 +373,7 @@ object UserIdentityManager {
         val osVersion = getOsVersion()
         val networkType = getNetworkType(context)
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val now = System.currentTimeMillis()
+        val now = nowMillis
 
         val cachedIp = prefs.getString(KEY_LAST_PUBLIC_IP, null)?.takeIf { it.isNotBlank() }
         val cachedLocation = prefs.getString(KEY_LAST_LOCATION, null).orEmpty()

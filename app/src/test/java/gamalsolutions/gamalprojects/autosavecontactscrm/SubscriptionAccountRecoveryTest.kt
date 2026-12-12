@@ -953,6 +953,374 @@ class SubscriptionAccountRecoveryTest {
         assertEquals(25L * 1440L - 120L, profileAfter2Hours.remainingMinutes)
     }
 
+    @Test
+    fun `elapsed and remaining subscription durations are sent in connect, verify, and usage requests`() = runTest {
+        val baseNow = 1_780_000_000_000L
+        val clock = FakeTimeProvider(initialWallClock = baseNow)
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_elapsed_sync")
+        val stableUid = UserIdentityManager.getStableUserId(context)
+        val oneMonthExpiry = baseNow + 30L * 86_400_000L
+
+        val capturedConnect = mutableListOf<SubscriptionConnectRequest>()
+        val capturedVerify = mutableListOf<SubscriptionVerifyRequest>()
+        val capturedUsage = mutableListOf<SubscriptionUsageRequest>()
+
+        val telemetryApi = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> {
+                capturedConnect.add(request)
+                return Response.success(SubscriptionApiResponse(valid = true, isSubscribed = true, isActive = true))
+            }
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(
+                    valid = true,
+                    isSubscribed = true,
+                    isActive = true,
+                    code = request.code,
+                    planType = "1_MONTH",
+                    durationMonths = 1,
+                    activatedAt = baseNow,
+                    expiresAt = oneMonthExpiry,
+                    boundUserId = stableUid,
+                    accountId = request.accountId,
+                    email = request.email
+                )
+            )
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> {
+                capturedVerify.add(request)
+                return Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        code = request.code,
+                        planType = "1_MONTH",
+                        durationMonths = 1,
+                        activatedAt = baseNow,
+                        expiresAt = oneMonthExpiry,
+                        boundUserId = stableUid
+                    )
+                )
+            }
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> {
+                capturedUsage.add(request)
+                return Response.success(SubscriptionApiResponse(valid = true))
+            }
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+        }
+
+        val repo = SubscriptionRepository(db, apiServiceOverride = telemetryApi, timeProvider = clock)
+        val act = repo.activateSubscriptionCode(
+            context = context,
+            rawCode = "ELAPSED-1M",
+            rawAccountInput = "subscriber@example.com",
+            requireAccountBinding = true
+        )
+        assertTrue(act is ActivationResult.Success)
+
+        // Advance time by exactly 90 minutes and 30 seconds
+        val elapsedMs = 90L * 60_000L + 30_000L
+        clock.advanceBy(elapsedMs)
+
+        val verifyOutcome = repo.verifyCurrentSession(context)
+        assertTrue(verifyOutcome.isAllowed)
+
+        assertTrue(repo.recordContactSaved(context))
+
+        val lastConnect = capturedConnect.last()
+        assertEquals(90L, lastConnect.elapsedMinutes)
+        assertEquals(5430L, lastConnect.elapsedSeconds)
+        assertEquals(baseNow, lastConnect.subscriptionStartedAt)
+        assertEquals(oneMonthExpiry, lastConnect.subscriptionExpiresAt)
+        assertEquals((oneMonthExpiry - (baseNow + elapsedMs)) / 60_000L, lastConnect.remainingMinutes)
+        assertEquals("subscriber@example.com", lastConnect.email)
+
+        val lastVerify = capturedVerify.last()
+        assertEquals(90L, lastVerify.elapsedMinutes)
+        assertEquals(5430L, lastVerify.elapsedSeconds)
+        assertEquals("subscriber@example.com", lastVerify.accountId)
+
+        val lastUsage = capturedUsage.last()
+        assertEquals(90L, lastUsage.elapsedMinutes)
+        assertEquals(5430L, lastUsage.elapsedSeconds)
+        assertEquals(baseNow, lastUsage.subscriptionStartedAt)
+        assertEquals(oneMonthExpiry, lastUsage.subscriptionExpiresAt)
+        assertEquals("subscriber@example.com", lastUsage.email)
+    }
+
+    @Test
+    fun `text-only monthly response heals stale 12-month cache and never becomes annual`() = runTest {
+        val baseNow = 1_780_000_000_000L
+        val clock = FakeTimeProvider(initialWallClock = baseNow)
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_monthly_text_only")
+        val stableUid = UserIdentityManager.getStableUserId(context)
+        val staleOneYearExpiry = baseNow + 365L * 86_400_000L
+
+        // Pre-seed stale 12-month local DB record
+        db.subscriptionCodeDao().upsertCode(
+            SubscriptionCodeEntity(
+                code = "MONTHLY-TEXT-1M",
+                label = "باقة 12 شهراً",
+                durationMinutes = 525_600L,
+                isSubscribed = true,
+                isActive = true,
+                boundUserId = stableUid,
+                activatedAt = baseNow,
+                expiresAt = staleOneYearExpiry
+            )
+        )
+        db.settingDao().insertSetting(SettingEntity("active_subscription_code", "MONTHLY-TEXT-1M"))
+        UserIdentityManager.upsertIdentityProfileOnly(
+            db = db,
+            snapshot = UserIdentityManager.getCachedSnapshot(context, baseNow),
+            activeCode = "MONTHLY-TEXT-1M"
+        )
+
+        // Server omits expires_at AND duration_months, sending ONLY text plan="monthly" and plan_label="شهري"
+        val monthlyTextApi = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(valid = true, isSubscribed = true, isActive = true)
+            )
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse())
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(
+                    valid = true,
+                    isSubscribed = true,
+                    isActive = true,
+                    code = "MONTHLY-TEXT-1M",
+                    plan = "monthly",
+                    planLabel = "شهري",
+                    boundUserId = stableUid
+                )
+            )
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+        }
+
+        val repo = SubscriptionRepository(db, apiServiceOverride = monthlyTextApi, timeProvider = clock)
+        val outcome = repo.verifyCurrentSession(context)
+        assertTrue(outcome.isAllowed)
+        assertNotNull(outcome.activeInfo)
+        assertEquals(SubscriptionPlanTier.ONE_MONTH, outcome.activeInfo!!.planTier)
+        val resolvedDays = (outcome.activeInfo!!.expiresAt!! - outcome.activeInfo!!.activatedAt) / 86_400_000L
+        assertTrue("Expected ~30 days (not 365 days), got $resolvedDays", resolvedDays in 28L..31L)
+
+        val healedEntity = db.subscriptionCodeDao().getCode("MONTHLY-TEXT-1M")!!
+        assertTrue("Expected DB durationMinutes around 1 month, got ${healedEntity.durationMinutes}", healedEntity.durationMinutes in 40_000L..45_000L)
+    }
+
+    @Test
+    fun `nonexistent or mismatched phone or email in database is clearly shown and rejected during activation and migration`() = runTest {
+        val baseNow = 1_780_000_000_000L
+        val clock = FakeTimeProvider(initialWallClock = baseNow)
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_missing_acct")
+        val stableUid = UserIdentityManager.getStableUserId(context)
+
+        var mode = "ACCOUNT_MISSING_404"
+        var verifyCalled = 0
+
+        val api = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> = when (mode) {
+                "MIGRATION_MISSING" -> Response.success(
+                    SubscriptionApiResponse(
+                        valid = false,
+                        isSubscribed = false,
+                        isActive = false,
+                        accountExists = false,
+                        status = "account_not_found"
+                    )
+                )
+                "MIGRATION_FOUND" -> Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        accountExists = true,
+                        accountId = request.accountId,
+                        email = request.email
+                    )
+                )
+                else -> Response.success(SubscriptionApiResponse(valid = true, isSubscribed = true, isActive = true))
+            }
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> = when (mode) {
+                "ACCOUNT_MISSING_404" -> {
+                    val err = """{"account_exists":false,"status":"account_not_found","message":""}"""
+                        .toResponseBody("application/json".toMediaTypeOrNull())
+                    Response.error(404, err)
+                }
+                "ACCOUNT_MISMATCH_200" -> Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        code = request.code,
+                        durationMonths = 1,
+                        boundUserId = stableUid,
+                        phone = "+967770000000"
+                    )
+                )
+                else -> Response.success(SubscriptionApiResponse(valid = false))
+            }
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> {
+                verifyCalled++
+                return Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        code = request.code,
+                        durationMonths = 1,
+                        boundUserId = stableUid
+                    )
+                )
+            }
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+        }
+
+        val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
+
+        // 1. Activation with nonexistent phone/email in DB -> MUST reject immediately and NOT bypass via verifySession
+        mode = "ACCOUNT_MISSING_404"
+        val missingRes = repo.activateSubscriptionCode(
+            context = context,
+            rawCode = "CODE-MISSING-ACCT",
+            rawAccountInput = "missing@example.com",
+            requireAccountBinding = true
+        )
+        assertTrue(missingRes is ActivationResult.Failure)
+        assertEquals(0, verifyCalled)
+        assertTrue(
+            "Expected clear not-found message, got: ${(missingRes as ActivationResult.Failure).reason}",
+            missingRes.reason.contains("غير موجود")
+        )
+
+        // 2. Activation where DB record belongs to a different phone number -> MUST reject
+        mode = "ACCOUNT_MISMATCH_200"
+        val mismatchRes = repo.activateSubscriptionCode(
+            context = context,
+            rawCode = "CODE-MISMATCH",
+            rawAccountInput = "967771111111",
+            requireAccountBinding = true
+        )
+        assertTrue(mismatchRes is ActivationResult.Failure)
+        assertTrue(
+            "Expected mismatch message, got: ${(mismatchRes as ActivationResult.Failure).reason}",
+            mismatchRes.reason.contains("غير مطابق")
+        )
+
+        // 3. Migration sync when user enters an email/phone that does NOT exist in DB -> MUST reject and NOT bind
+        UserIdentityManager.upsertIdentityProfileOnly(
+            db = db,
+            snapshot = UserIdentityManager.getCachedSnapshot(context, baseNow),
+            activeCode = "LEGACY-CODE"
+        )
+        mode = "MIGRATION_MISSING"
+        val migRejected = repo.completeExistingUserMigration(context, "unknown-user@example.com")
+        assertTrue(migRejected is MigrationBindingResult.Failed)
+        assertTrue(
+            "Expected clear not-found message, got: ${(migRejected as MigrationBindingResult.Failed).reason}",
+            migRejected.reason.contains("غير موجود")
+        )
+        val unmigratedProfile = db.userDeviceProfileDao().findByCurrentOrOriginalUserId(stableUid)!!
+        assertEquals(SubscriptionConstants.ACCOUNT_TYPE_PENDING, unmigratedProfile.accountType)
+
+        // 4. Migration sync with valid DB-confirmed email -> succeeds cleanly
+        mode = "MIGRATION_FOUND"
+        val migOk = repo.completeExistingUserMigration(context, "existing-user@example.com")
+        assertTrue(migOk is MigrationBindingResult.Success)
+        assertEquals("existing-user@example.com", (migOk as MigrationBindingResult.Success).accountId)
+    }
+
     private fun stubApi(code: String, expiresAt: Long): SubscriptionApiService = object : SubscriptionApiService {
         override suspend fun connectAndSyncUser(
             authorization: String?,

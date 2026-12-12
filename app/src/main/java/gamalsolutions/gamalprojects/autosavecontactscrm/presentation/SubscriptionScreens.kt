@@ -485,6 +485,14 @@ fun SubscriptionGateScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Spacer(modifier = Modifier.height(8.dp))
+                        val accountFieldHasError = !gateError.isNullOrBlank() && (
+                            gateError!!.contains("البريد") ||
+                                gateError!!.contains("الإيميل") ||
+                                gateError!!.contains("الهاتف") ||
+                                gateError!!.contains("الرقم") ||
+                                gateError!!.contains("الحساب") ||
+                                gateError!!.contains("قاعدة البيانات")
+                            )
                         OutlinedTextField(
                             value = accountInput,
                             onValueChange = {
@@ -502,10 +510,11 @@ fun SubscriptionGateScreen(
                                 Icon(
                                     imageVector = Icons.Filled.AlternateEmail,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
+                                    tint = if (accountFieldHasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                                 )
                             },
                             singleLine = true,
+                            isError = accountFieldHasError,
                             textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr),
                             keyboardOptions = KeyboardOptions(
                                 imeAction = ImeAction.Next
@@ -634,6 +643,7 @@ fun SubscriptionGateScreen(
                                 .background(alertColor.copy(alpha = 0.14f))
                                 .border(1.dp, alertColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
                                 .padding(12.dp)
+                                .testTag("gate_error_banner")
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
@@ -711,7 +721,7 @@ fun SubscriptionGateScreen(
                     Spacer(modifier = Modifier.height(10.dp))
 
                     OutlinedButton(
-                        onClick = { subscriptionViewModel.requestCodeReview(codeInput) },
+                        onClick = { subscriptionViewModel.requestCodeReview(codeInput, accountInput) },
                         enabled = !isVerifying && !isSubmittingReview,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier

@@ -193,6 +193,7 @@ fun RecoverySecretOneTimeDialog(
 fun ExistingAccountMigrationDialog(
     errorMessage: String?,
     isSubmitting: Boolean,
+    onInputChanged: () -> Unit = {},
     onSubmit: (String) -> Unit
 ) {
     var accountInput by remember { mutableStateOf("") }
@@ -256,7 +257,10 @@ fun ExistingAccountMigrationDialog(
 
                 OutlinedTextField(
                     value = accountInput,
-                    onValueChange = { accountInput = it },
+                    onValueChange = {
+                        accountInput = it
+                        if (!errorMessage.isNullOrBlank()) onInputChanged()
+                    },
                     label = { Text(tr("البريد الإلكتروني أو رقم الهاتف", "Email or Phone Number")) },
                     placeholder = { Text("name@example.com / 9677XXXXXXXX") },
                     leadingIcon = { Icon(Icons.Filled.AlternateEmail, contentDescription = null) },
@@ -277,14 +281,32 @@ fun ExistingAccountMigrationDialog(
                 )
 
                 if (!errorMessage.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = errorMessage,
-                        color = MaterialTheme.colorScheme.error,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.error.copy(alpha = 0.12f))
+                            .border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                            .padding(10.dp)
+                            .testTag("migration_error_text")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = errorMessage,
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))

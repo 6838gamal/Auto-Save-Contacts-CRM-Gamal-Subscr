@@ -457,6 +457,10 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
         pending?.invoke()
     }
 
+    fun clearMigrationError() {
+        _migrationError.value = null
+    }
+
     fun submitExistingUserMigration(accountInput: String) {
         viewModelScope.launch {
             _isSubmittingMigration.value = true
@@ -534,14 +538,20 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun requestCodeReview(code: String) {
+    fun requestCodeReview(code: String, accountInput: String = "") {
         viewModelScope.launch {
             _isSubmittingReview.value = true
             _gateError.value = null
             _reviewNotice.value = null
             _isConnectionError.value = false
             try {
-                when (val result = repo.submitReviewRequest(getApplication(), code)) {
+                when (
+                    val result = repo.submitReviewRequest(
+                        context = getApplication(),
+                        rawCode = code,
+                        rawAccountInput = accountInput.trim().takeIf { it.isNotBlank() }
+                    )
+                ) {
                     is ReviewRequestResult.Success -> {
                         _identitySnapshot.value = UserIdentityManager.getCachedSnapshot(getApplication())
                         _reviewNotice.value = result.message

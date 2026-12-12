@@ -201,6 +201,7 @@ fun AutoSaveCrmApp(
                     ExistingAccountMigrationDialog(
                         errorMessage = migrationError,
                         isSubmitting = isSubmittingMigration,
+                        onInputChanged = { subscriptionViewModel.clearMigrationError() },
                         onSubmit = { input -> subscriptionViewModel.submitExistingUserMigration(input) }
                     )
                 }

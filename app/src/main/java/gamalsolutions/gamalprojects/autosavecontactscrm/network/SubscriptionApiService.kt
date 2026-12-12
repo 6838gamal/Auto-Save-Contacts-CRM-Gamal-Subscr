@@ -67,7 +67,17 @@ class FlexibleLongAdapterFactory : JsonAdapter.Factory {
         raw.toLongOrNull()?.let { return it }
         raw.toDoubleOrNull()?.let { return it.toLong() }
 
-        val normalizedFractional = raw.replace(Regex("\\.(\\d{3})\\d+"), ".$1")
+        val normalizedFractional = raw
+            .replace(Regex("\\.(\\d{3})\\d+"), ".$1")
+            .replace(Regex("\\.(\\d{1,2})(?=[^\\d]|$)")) { mr ->
+                "." + mr.groupValues[1].padEnd(3, '0')
+            }
+        val normalizedOffsets = listOf(raw, normalizedFractional).distinct().flatMap { candidate ->
+            val withColonOffset = candidate
+                .replace(Regex("([+-]\\d{2})(\\d{2})$"), "$1:$2")
+                .replace(Regex("([+-]\\d{2})$"), "$1:00")
+            listOf(candidate, withColonOffset).distinct()
+        }
         val utcTz = TimeZone.getTimeZone("UTC")
         val utcPatterns = listOf(
             "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
@@ -76,12 +86,16 @@ class FlexibleLongAdapterFactory : JsonAdapter.Factory {
             "yyyy-MM-dd'T'HH:mm:ssXXX",
             "yyyy-MM-dd'T'HH:mm:ss.SSS",
             "yyyy-MM-dd'T'HH:mm:ss",
+            "yyyy-MM-dd HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd HH:mm:ss'Z'",
+            "yyyy-MM-dd HH:mm:ss.SSSXXX",
+            "yyyy-MM-dd HH:mm:ssXXX",
             "yyyy-MM-dd HH:mm:ss.SSS",
             "yyyy-MM-dd HH:mm:ss",
             "yyyy-MM-dd"
         )
         for (pattern in utcPatterns) {
-            for (candidate in listOf(raw, normalizedFractional)) {
+            for (candidate in normalizedOffsets) {
                 try {
                     val sdf = SimpleDateFormat(pattern, Locale.US).apply {
                         timeZone = utcTz
@@ -342,6 +356,8 @@ data class SubscriptionApiResponse(
     @Json(name = "status") val status: String = "",
     @Json(name = "message") val message: String = "",
     @Json(name = "code") val code: String = "",
+    @Json(name = "active_code") val activeCode: String? = null,
+    @Json(name = "subscription_code") val subscriptionCode: String? = null,
     @Json(name = "plan_label") val planLabel: String = "",
     @Json(name = "plan_type") val planType: String? = null,
     @Json(name = "code_type") val codeType: String? = null,
@@ -362,12 +378,19 @@ data class SubscriptionApiResponse(
     @Json(name = "free_tier_exhausted") val freeTierExhausted: Boolean = false,
     @Json(name = "activated_at") val activatedAt: Long? = null,
     @Json(name = "expires_at") val expiresAt: Long? = null,
+    @Json(name = "end_date") val endDate: Long? = null,
     @Json(name = "bound_user_id") val boundUserId: String? = null,
     @Json(name = "bound_ip") val boundIp: String? = null,
     @Json(name = "device_id") val deviceId: String? = null,
     @Json(name = "enforce_ip_lock") val enforceIpLock: Boolean? = null,
-    @Json(name = "prevent_duplicate_per_device") val preventDuplicatePerDevice: Boolean? = null
-)
+    @Json(name = "prevent_duplicate_per_device") val preventDuplicatePerDevice: Boolean? = null,
+    @Json(name = "account_id") val accountId: String? = null,
+    @Json(name = "account_type") val accountType: String? = null,
+    @Json(name = "account_status") val accountStatus: String? = null
+) {
+    fun resolvedCode(): String = code.ifBlank { activeCode.orEmpty() }.ifBlank { subscriptionCode.orEmpty() }.trim()
+    fun resolvedExpiresAt(): Long? = expiresAt ?: endDate
+}
 
 interface SubscriptionApiService {
 

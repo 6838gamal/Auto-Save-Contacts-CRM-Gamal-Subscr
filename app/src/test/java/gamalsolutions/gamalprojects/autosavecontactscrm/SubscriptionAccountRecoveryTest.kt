@@ -19,12 +19,17 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionConn
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionReviewRequest
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionUsageRequest
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionVerifyRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.FlexibleLongAdapterFactory
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ActivationResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.MigrationBindingResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ReactivationResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RestoreAccountResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.SubscriptionPlanTier
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.SubscriptionRepository
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -415,6 +420,301 @@ class SubscriptionAccountRecoveryTest {
         val snap4 = snap3.copy(publicIp = "10.0.0.4", networkType = "Wi-Fi", capturedAt = t0 + 4_000_000L)
         assertTrue(UserIdentityManager.recordNetworkEventIfChanged(context, db, snap4, snap4.capturedAt))
         assertEquals(2, db.subscriptionAuditLogDao().countByEventType(uid, "NETWORK_CHANGED"))
+    }
+
+    @Test
+    fun `reinstall with same ANDROID_ID recovers subscription via connect plus verify even when connect omits valid and expires_at`() = runTest {
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_reinstall_same_id")
+        val sameUserId = UserIdentityManager.getStableUserId(context)
+        val activatedAt = clock.wallClock() - 2L * 86_400_000L
+        val expectedExpiresAt = activatedAt + 30L * 86_400_000L
+        var verifyCalls = 0
+
+        val reinstallApi = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                // Simulate backend /connect returning active_code & subscribed flags WITHOUT valid=true or expires_at
+                SubscriptionApiResponse(
+                    valid = false,
+                    isSubscribed = true,
+                    isActive = true,
+                    activeCode = "SUB-REINST-1M",
+                    freeTierExhausted = true,
+                    freeContactsUsed = 100,
+                    boundUserId = request.userId
+                )
+            )
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse())
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> {
+                verifyCalls++
+                assertEquals("SUB-REINST-1M", request.code)
+                assertEquals(sameUserId, request.userId)
+                return Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        code = request.code,
+                        planType = "1_MONTH",
+                        durationMonths = 1,
+                        activatedAt = activatedAt,
+                        expiresAt = expectedExpiresAt,
+                        boundUserId = sameUserId
+                    )
+                )
+            }
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+        }
+
+        // Local DB is completely wiped (simulating accidental uninstall + reinstall with same ANDROID_ID)
+        val repo = SubscriptionRepository(db, apiServiceOverride = reinstallApi, timeProvider = clock)
+        val outcome = repo.verifyCurrentSession(context)
+
+        assertEquals(1, verifyCalls)
+        assertTrue(outcome.isAllowed)
+        assertNotNull(outcome.activeInfo)
+        assertEquals("SUB-REINST-1M", outcome.activeInfo!!.code)
+        assertEquals(SubscriptionPlanTier.ONE_MONTH, outcome.activeInfo!!.planTier)
+        assertEquals(expectedExpiresAt, outcome.activeInfo!!.expiresAt)
+        assertTrue(repo.canSaveNewContact(context))
+        assertTrue(repo.isSubscriptionActive(sameUserId, context, clock.wallClock()))
+    }
+
+    @Test
+    fun `reinstall manual code re-entry falls back to verifySession for same userId and rejects different userId`() = runTest {
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_reenter_code")
+        val sameUserId = UserIdentityManager.getStableUserId(context)
+        val expectedExpiresAt = clock.wallClock() + 30L * 86_400_000L
+        var verifyBoundOwner = sameUserId
+
+        val api = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> {
+                // Server rejects /activate with 409 because this code was already activated before uninstall
+                val errBody = """{"message":"الكود مفعل مسبقاً"}"""
+                    .toResponseBody("application/json".toMediaTypeOrNull())
+                return Response.error(409, errBody)
+            }
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(
+                    valid = true,
+                    isSubscribed = true,
+                    isActive = true,
+                    code = request.code,
+                    planType = "1_MONTH",
+                    durationMonths = 1,
+                    activatedAt = clock.wallClock(),
+                    expiresAt = expectedExpiresAt,
+                    boundUserId = verifyBoundOwner
+                )
+            )
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+        }
+
+        val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
+
+        // 1. Different userId in verifySession -> MUST stay strictly rejected
+        verifyBoundOwner = "USR-OTHER-999"
+        val rejected = repo.activateSubscriptionCode(
+            context = context,
+            rawCode = "CODE-REENTER-1M",
+            rawAccountInput = "owner@example.com",
+            requireAccountBinding = true
+        )
+        assertTrue(rejected is ActivationResult.Failure)
+
+        // 2. Matching userId -> recovers active 1-month subscription seamlessly
+        verifyBoundOwner = sameUserId
+        val recovered = repo.activateSubscriptionCode(
+            context = context,
+            rawCode = "CODE-REENTER-1M",
+            rawAccountInput = "owner@example.com",
+            requireAccountBinding = true
+        )
+        assertTrue(recovered is ActivationResult.Success)
+        val info = (recovered as ActivationResult.Success).info
+        assertEquals(SubscriptionPlanTier.ONE_MONTH, info.planTier)
+        assertEquals(expectedExpiresAt, info.expiresAt)
+        assertTrue(repo.isSubscriptionActive(sameUserId, context, clock.wallClock()))
+    }
+
+    @Test
+    fun `one-month code stays 1 month across navigation and minimal verify sync and never expands into 12 months`() = runTest {
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_one_month_stable")
+        val now = clock.wallClock()
+
+        val api = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(valid = true, isSubscribed = true, isActive = true)
+            )
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(
+                    valid = true,
+                    isSubscribed = true,
+                    isActive = true,
+                    code = request.code,
+                    // Intentionally includes digits '1' and '2' ("1_MONTH" + "عرض 2") to ensure cleanNumber concatenation cannot misclassify as 12 months!
+                    planType = "1_MONTH",
+                    planLabel = "باقة 1 شهر - عرض 2",
+                    durationMonths = 1,
+                    activatedAt = now,
+                    boundUserId = request.userId
+                )
+            )
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                // Minimal /verify payload omitting expiresAt and durationMonths during background navigation sync
+                SubscriptionApiResponse(
+                    valid = true,
+                    isSubscribed = true,
+                    isActive = true,
+                    code = request.code,
+                    planType = "SUBSCRIBED",
+                    planLabel = "",
+                    durationMonths = 0,
+                    boundUserId = request.userId
+                )
+            )
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+        }
+
+        val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
+        val act = repo.activateSubscriptionCode(
+            context = context,
+            rawCode = "ONE-MONTH-CODE",
+            rawAccountInput = "967771234567",
+            requireAccountBinding = true
+        )
+        assertTrue(act is ActivationResult.Success)
+        val initialInfo = (act as ActivationResult.Success).info
+        assertEquals(SubscriptionPlanTier.ONE_MONTH, initialInfo.planTier)
+        val initialDays = (initialInfo.expiresAt!! - initialInfo.activatedAt) / 86_400_000L
+        assertTrue("Expected ~30 days on activation, got $initialDays", initialDays in 28L..31L)
+
+        // Simulate navigating in the app and returning while periodic verifyCurrentSession runs
+        clock.advanceBy(60_000L)
+        val afterSync = repo.verifyCurrentSession(context)
+        assertTrue(afterSync.isAllowed)
+        assertNotNull(afterSync.activeInfo)
+        assertEquals(SubscriptionPlanTier.ONE_MONTH, afterSync.activeInfo!!.planTier)
+        assertEquals(initialInfo.expiresAt, afterSync.activeInfo!!.expiresAt)
+        val daysAfterSync = (afterSync.activeInfo!!.expiresAt!! - afterSync.activeInfo!!.activatedAt) / 86_400_000L
+        assertTrue("Expected ~30 days after sync, got $daysAfterSync", daysAfterSync in 28L..31L)
+
+        // Also check checkLocalAccessQuick & observeActiveSubscription stream
+        val quick = repo.checkLocalAccessQuick(context)
+        assertNotNull(quick.activeInfo)
+        assertEquals(SubscriptionPlanTier.ONE_MONTH, quick.activeInfo!!.planTier)
+        assertEquals(initialInfo.expiresAt, quick.activeInfo!!.expiresAt)
+
+        val live = repo.observeActiveSubscription().first()
+        assertNotNull(live)
+        assertEquals(SubscriptionPlanTier.ONE_MONTH, live!!.planTier)
+        assertEquals(initialInfo.expiresAt, live.expiresAt)
+
+        // Verify Postgres timestamp formats parse cleanly via FlexibleLongAdapterFactory
+        val moshi = com.squareup.moshi.Moshi.Builder().add(FlexibleLongAdapterFactory()).build()
+        val adapter = moshi.adapter(SubscriptionApiResponse::class.java)
+        val parsedPg = adapter.fromJson(
+            """{"valid":true,"is_subscribed":true,"is_active":true,"active_code":"PG-1M","activated_at":"2026-05-01 10:00:00+00","expires_at":"2026-06-01 10:00:00.5+00"}"""
+        )
+        assertNotNull(parsedPg)
+        assertEquals("PG-1M", parsedPg!!.resolvedCode())
+        assertNotNull(parsedPg.activatedAt)
+        assertNotNull(parsedPg.resolvedExpiresAt())
+        val pgDays = (parsedPg.resolvedExpiresAt()!! - parsedPg.activatedAt!!) / 86_400_000L
+        assertEquals(31L, pgDays)
     }
 
     private fun stubApi(code: String, expiresAt: Long): SubscriptionApiService = object : SubscriptionApiService {

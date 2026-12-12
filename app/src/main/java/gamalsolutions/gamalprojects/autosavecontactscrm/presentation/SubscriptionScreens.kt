@@ -56,7 +56,7 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.Subscriptio
 
 internal fun localizedPlanTitle(info: ActiveSubscriptionInfo, language: AppLanguage): String {
     val customLabel = info.label.trim()
-    val genericDefaults = setOf("باقة 5 أشهر", "باقة 12 شهراً", "اشتراك محدد المدة")
+    val genericDefaults = setOf("باقة شهر واحد", "باقة 5 أشهر", "باقة 12 شهراً", "اشتراك محدد المدة")
     if (language == AppLanguage.ARABIC) {
         return customLabel.ifBlank { info.planTier.displayTitle }
     }
@@ -64,6 +64,7 @@ internal fun localizedPlanTitle(info: ActiveSubscriptionInfo, language: AppLangu
         return customLabel
     }
     return when (info.planTier) {
+        SubscriptionPlanTier.ONE_MONTH -> "1-Month Plan"
         SubscriptionPlanTier.FIVE_MONTHS -> "5-Month Plan"
         SubscriptionPlanTier.TWELVE_MONTHS -> "12-Month Plan"
         else -> customLabel.takeIf { it.isNotBlank() && it != "اشتراك محدد المدة" } ?: "Timed Plan"

@@ -461,6 +461,13 @@ fun SubscriptionDetailsScreen(
                             dateFormatter.format(Date(it))
                         } ?: tr("غير محدد", "N/A")
                     )
+                    DetailRow(
+                        label = tr("المدة المستغرقة:", "Elapsed Duration:"),
+                        value = formatElapsedDuration(
+                            activeSub?.activatedAt ?: profile?.subscriptionStartedAt,
+                            nowMillis
+                        )
+                    )
                     val remainingLabel = (activeSub?.expiresAt ?: profile?.subscriptionExpiresAt)?.let { exp ->
                         formatRemainingDuration(exp, false, nowMillis)
                     } ?: tr(

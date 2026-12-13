@@ -305,30 +305,47 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun syncConnectionAndUserData(onAutoUnlocked: (() -> Unit)? = null) {
+    fun syncConnectionAndUserData(
+        accountInput: String = "",
+        onAutoUnlocked: (() -> Unit)? = null
+    ) {
         viewModelScope.launch {
-            performConnectionAndClientSync(showCheckingState = true, onAutoUnlocked = onAutoUnlocked)
+            performConnectionAndClientSync(
+                showCheckingState = true,
+                accountInput = accountInput,
+                onAutoUnlocked = onAutoUnlocked
+            )
         }
     }
 
     private suspend fun performConnectionAndClientSync(
         showCheckingState: Boolean,
+        accountInput: String = "",
         onAutoUnlocked: (() -> Unit)? = null
     ) {
         syncMutex.withLock {
+            val explicitAccount = accountInput.trim().takeIf { it.isNotBlank() }
             if (showCheckingState) {
                 _isRefreshingIdentity.value = true
                 _dbConnectionStatus.value = DbConnectionStatus.Checking
+                if (explicitAccount != null) {
+                    _gateError.value = null
+                    _reviewNotice.value = null
+                    _isConnectionError.value = false
+                }
             }
             try {
-                val outcome = repo.verifyCurrentSession(getApplication())
+                val outcome = repo.verifyCurrentSession(
+                    context = getApplication(),
+                    rawAccountInput = explicitAccount
+                )
                 _identitySnapshot.value = UserIdentityManager.getCachedSnapshot(getApplication())
                 _activeSubscription.value = outcome.activeInfo
                 _freeAccessState.value = outcome.freeAccessState
                 _dbConnectionStatus.value = outcome.dbStatus
                 _isExplicitlyLocked.value =
                     !outcome.isAllowed && outcome.activeInfo == null && outcome.freeAccessState.isExhausted
-                if (!outcome.isAllowed && !outcome.errorMessage.isNullOrBlank()) {
+                if (!outcome.errorMessage.isNullOrBlank()) {
                     _gateError.value = outcome.errorMessage
                     _isConnectionError.value = outcome.isConnectionError
                 } else if (outcome.activeInfo != null) {
@@ -336,10 +353,18 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
                     _isConnectionError.value = false
                     onAutoUnlocked?.invoke()
                 } else if (outcome.isAllowed && !outcome.freeAccessState.isExhausted) {
-                    val currentErr = _gateError.value.orEmpty()
-                    if (currentErr.contains("انته") || currentErr.contains("الحد المجاني") || currentErr.contains("الحد الأقصى") || currentErr.contains("موقوف")) {
+                    if (explicitAccount != null) {
                         _gateError.value = null
                         _isConnectionError.value = false
+                        if (!outcome.isConnectionError && outcome.dbStatus is DbConnectionStatus.Connected) {
+                            _reviewNotice.value = "تم العثور على الحساب في قاعدة البيانات، ولا يوجد اشتراك مدفوع نشط حالياً."
+                        }
+                    } else {
+                        val currentErr = _gateError.value.orEmpty()
+                        if (currentErr.contains("انته") || currentErr.contains("الحد المجاني") || currentErr.contains("الحد الأقصى") || currentErr.contains("موقوف")) {
+                            _gateError.value = null
+                            _isConnectionError.value = false
+                        }
                     }
                 }
             } catch (_: Throwable) {

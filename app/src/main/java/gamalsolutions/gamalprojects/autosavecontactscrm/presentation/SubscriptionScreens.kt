@@ -131,18 +131,36 @@ fun SubscriptionGateScreen(
         }
     }
 
-    val submitAction = {
-        subscriptionViewModel.submitSubscriptionCode(
-            code = codeInput,
+    val syncAccountAction = {
+        subscriptionViewModel.syncConnectionAndUserData(
             accountInput = accountInput,
-            requireAccountBinding = needsAccountBinding
-        ) {
-            Toast.makeText(
-                context,
-                trText(appLanguage, "تم تفعيل الاشتراك بنجاح!", "Subscription activated successfully!"),
-                Toast.LENGTH_SHORT
-            ).show()
-            onUnlocked()
+            onAutoUnlocked = {
+                Toast.makeText(
+                    context,
+                    trText(appLanguage, "تم العثور على اشتراكك وتفعيله بنجاح!", "Subscription synced & activated successfully!"),
+                    Toast.LENGTH_SHORT
+                ).show()
+                onUnlocked()
+            }
+        )
+    }
+
+    val submitAction = {
+        if (codeInput.isBlank() && accountInput.isNotBlank()) {
+            syncAccountAction()
+        } else {
+            subscriptionViewModel.submitSubscriptionCode(
+                code = codeInput,
+                accountInput = accountInput,
+                requireAccountBinding = needsAccountBinding
+            ) {
+                Toast.makeText(
+                    context,
+                    trText(appLanguage, "تم تفعيل الاشتراك بنجاح!", "Subscription activated successfully!"),
+                    Toast.LENGTH_SHORT
+                ).show()
+                onUnlocked()
+            }
         }
     }
 
@@ -402,14 +420,17 @@ fun SubscriptionGateScreen(
                 dbStatus = dbStatus,
                 isBusy = isRefreshing || isVerifying,
                 onRetrySync = {
-                    subscriptionViewModel.syncConnectionAndUserData(onAutoUnlocked = {
-                        Toast.makeText(
-                            context,
-                            trText(appLanguage, "تم تفعيل اشتراكك بنجاح!", "Subscription activated successfully!"),
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        onUnlocked()
-                    })
+                    subscriptionViewModel.syncConnectionAndUserData(
+                        accountInput = accountInput,
+                        onAutoUnlocked = {
+                            Toast.makeText(
+                                context,
+                                trText(appLanguage, "تم تفعيل اشتراكك بنجاح!", "Subscription activated successfully!"),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            onUnlocked()
+                        }
+                    )
                 }
             )
 
@@ -524,6 +545,27 @@ fun SubscriptionGateScreen(
                                 .fillMaxWidth()
                                 .testTag("activation_account_input")
                         )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = syncAccountAction,
+                            enabled = !isRefreshing && !isVerifying && !isSubmittingReview && accountInput.isNotBlank(),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("sync_account_db_button")
+                        ) {
+                            Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = tr(
+                                    "مزامنة والتحقق من الحساب في قاعدة البيانات",
+                                    "Sync & Verify Account in Database"
+                                ),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                         Spacer(modifier = Modifier.height(14.dp))
                     } else if (!currentProfile?.accountId.isNullOrBlank()) {
                         Surface(
@@ -799,14 +841,17 @@ fun SubscriptionGateScreen(
                             Spacer(modifier = Modifier.height(8.dp))
                             TextButton(
                                 onClick = {
-                                    subscriptionViewModel.syncConnectionAndUserData(onAutoUnlocked = {
-                                        Toast.makeText(
-                                            context,
-                                            trText(appLanguage, "تم اعتماد اشتراكك والدخول بنجاح!", "Subscription approved!"),
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                        onUnlocked()
-                                    })
+                                    subscriptionViewModel.syncConnectionAndUserData(
+                                        accountInput = accountInput,
+                                        onAutoUnlocked = {
+                                            Toast.makeText(
+                                                context,
+                                                trText(appLanguage, "تم اعتماد اشتراكك والدخول بنجاح!", "Subscription approved!"),
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                            onUnlocked()
+                                        }
+                                    )
                                 },
                                 modifier = Modifier.testTag("check_approval_button")
                             ) {
@@ -1591,6 +1636,12 @@ fun AlreadySubscribedCountdownCard(
             )
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = Color.Gray.copy(alpha = 0.15f))
             IdentityInfoRow(
+                label = tr("المدة المستغرقة", "Elapsed Duration"),
+                value = formatElapsedDuration(info.activatedAt, nowMillis),
+                isMonospace = false
+            )
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = Color.Gray.copy(alpha = 0.15f))
+            IdentityInfoRow(
                 label = tr("الباقة / الكود", "Plan / Code"),
                 value = "$planTitle (${info.code})",
                 isMonospace = false
@@ -2083,6 +2134,19 @@ fun SubscriptionStatusCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                Text(text = tr("المدة المستغرقة:", "Elapsed:"), fontSize = 12.sp, color = Color.Gray)
+                Text(
+                    text = formatElapsedDuration(info.activatedAt, nowMillis),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
                 Text(text = tr("معرف الجهاز / المستخدم:", "Device / User ID:"), fontSize = 12.sp, color = Color.Gray)
                 Text(
                     text = info.boundUserId,
@@ -2278,5 +2342,20 @@ fun formatRemainingDuration(expiresAt: Long?, isLifetime: Boolean, now: Long): S
         parts.days > 0 -> "${parts.days} يوم و ${parts.hours} ساعة و ${parts.minutes} دقيقة"
         parts.hours > 0 -> "${parts.hours} ساعة و ${parts.minutes} دقيقة و ${parts.seconds} ثانية"
         else -> "${parts.minutes} دقيقة و ${parts.seconds} ثانية"
+    }
+}
+
+fun formatElapsedDuration(activatedAt: Long?, now: Long): String {
+    if (activatedAt == null || activatedAt <= 0L) return "غير متوفر"
+    val diff = (now - activatedAt).coerceAtLeast(0L)
+    val totalSeconds = diff / 1000L
+    val days = totalSeconds / 86_400L
+    val hours = (totalSeconds % 86_400L) / 3_600L
+    val minutes = (totalSeconds % 3_600L) / 60L
+    val seconds = totalSeconds % 60L
+    return when {
+        days > 0 -> "$days يوم و $hours ساعة و $minutes دقيقة"
+        hours > 0 -> "$hours ساعة و $minutes دقيقة و $seconds ثانية"
+        else -> "$minutes دقيقة و $seconds ثانية"
     }
 }

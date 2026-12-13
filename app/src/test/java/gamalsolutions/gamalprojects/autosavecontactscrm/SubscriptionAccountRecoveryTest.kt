@@ -21,7 +21,11 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionConn
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionReviewRequest
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionUsageRequest
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionVerifyRequest
+import com.squareup.moshi.Moshi
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.FlexibleBooleanAdapterFactory
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.FlexibleIntAdapterFactory
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.FlexibleLongAdapterFactory
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.NullSafeStringAdapterFactory
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ActivationResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.MigrationBindingResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ReactivationResult
@@ -1320,6 +1324,335 @@ class SubscriptionAccountRecoveryTest {
         assertTrue(migOk is MigrationBindingResult.Success)
         assertEquals("existing-user@example.com", (migOk as MigrationBindingResult.Success).accountId)
     }
+
+    @Test
+    fun `moshi parses explicit null and nested data fields without throwing and unwraps cleanly`() {
+        val moshi = Moshi.Builder()
+            .add(FlexibleLongAdapterFactory())
+            .add(FlexibleIntAdapterFactory())
+            .add(FlexibleBooleanAdapterFactory())
+            .add(NullSafeStringAdapterFactory())
+            .build()
+        val adapter = moshi.adapter(SubscriptionApiResponse::class.java)
+        val rawJson = """
+            {
+              "success": 1,
+              "message": null,
+              "code": null,
+              "duration_months": null,
+              "used_contacts": null,
+              "data": {
+                "valid": "1",
+                "is_subscribed": true,
+                "is_active": 1,
+                "code": "MONTH-NULL-SAFE",
+                "duration_months": "1",
+                "plan_label": null,
+                "activated_at": "2025-07-01T00:00:00Z",
+                "expires_at": "2025-07-31T00:00:00Z",
+                "account": {
+                  "email": "user@example.com",
+                  "account_exists": true
+                }
+              }
+            }
+        """.trimIndent()
+
+        val parsed = adapter.fromJson(rawJson)
+        assertNotNull(parsed)
+        val flat = parsed!!.unwrapped()
+        assertEquals("MONTH-NULL-SAFE", flat.resolvedCode())
+        assertEquals(1, flat.resolvedDurationMonths())
+        assertEquals("user@example.com", flat.resolvedEmail())
+        assertEquals(true, flat.resolvedAccountExistsFlag())
+        assertTrue(flat.isActive)
+        assertTrue(flat.isSubscribed)
+        assertNotNull(flat.resolvedActivatedAt())
+        assertNotNull(flat.resolvedExpiresAt())
+    }
+
+    @Test
+    fun `monthly plan never becomes annual even if connect returns 12 months or server returns old activatedAt or 365d expiresAt`() = runTest {
+        val baseNow = 1_785_000_000_000L
+        val clock = FakeTimeProvider(initialWallClock = baseNow)
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_monthly_shield")
+        val stableUid = UserIdentityManager.getStableUserId(context)
+
+        var lastActivateElapsedMins = -1L
+        var lastActivateEmail: String? = null
+        var lastActivateRecoveryHash: String? = null
+        var postActivateConnectEmail: String? = null
+        var postActivateConnectRecoveryHash: String? = null
+        var lastVerifyElapsedMins = -1L
+        var lastClientSyncElapsedMins = -1L
+
+        val api = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> {
+                if (!request.email.isNullOrBlank()) {
+                    postActivateConnectEmail = request.email
+                }
+                if (!request.recoverySecretHash.isNullOrBlank()) {
+                    postActivateConnectRecoveryHash = request.recoverySecretHash
+                }
+                return Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        code = "MONTH-SHIELD-1M",
+                        planLabel = "PRO",
+                        durationMonths = 12,
+                        durationDays = 365,
+                        expiresAt = baseNow + 365L * 86_400_000L,
+                        boundUserId = stableUid
+                    )
+                )
+            }
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> {
+                lastActivateElapsedMins = request.elapsedMinutes ?: -1L
+                lastActivateEmail = request.email
+                lastActivateRecoveryHash = request.recoverySecretHash
+                return Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        code = request.code,
+                        planLabel = "VIP",
+                        durationMonths = 1,
+                        // Contradictory 365d expiresAt returned by buggy server alongside duration_months = 1
+                        activatedAt = baseNow,
+                        expiresAt = baseNow + 365L * 86_400_000L,
+                        boundUserId = stableUid,
+                        email = "monthly@example.com",
+                        accountExists = true
+                    )
+                )
+            }
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> {
+                lastVerifyElapsedMins = request.elapsedMinutes ?: -1L
+                return Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        code = "MONTH-SHIELD-1M",
+                        planLabel = "PRO",
+                        durationMonths = 12,
+                        // Buggy server trying to expand monthly plan to 362 days during navigation/background sync
+                        activatedAt = baseNow - 3L * 86_400_000L,
+                        expiresAt = baseNow + 362L * 86_400_000L,
+                        boundUserId = stableUid
+                    )
+                )
+            }
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> {
+                lastClientSyncElapsedMins = request.elapsedMinutes ?: -1L
+                return Response.success(SubscriptionApiResponse(valid = true))
+            }
+        }
+
+        val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
+        val actRes = repo.activateSubscriptionCode(
+            context = context,
+            rawCode = "MONTH-SHIELD-1M",
+            rawAccountInput = "monthly@example.com",
+            requireAccountBinding = true
+        )
+        assertTrue(actRes is ActivationResult.Success)
+        val actInfo = (actRes as ActivationResult.Success).info
+        assertEquals(SubscriptionPlanTier.ONE_MONTH, actInfo.planTier)
+        val actDays = (actInfo.expiresAt!! - actInfo.activatedAt) / 86_400_000L
+        assertTrue("Expected ~30 days on monthly activation, got $actDays", actDays in 28L..32L)
+        assertTrue(lastActivateElapsedMins >= 0L)
+        assertEquals("monthly@example.com", lastActivateEmail)
+        assertFalse(lastActivateRecoveryHash.isNullOrBlank())
+        assertEquals("monthly@example.com", postActivateConnectEmail)
+        assertEquals(lastActivateRecoveryHash, postActivateConnectRecoveryHash)
+
+        // Advance clock by 5 days -> sync session & clients -> must remain ONE_MONTH (never 362d) and send >= 7000 elapsed minutes!
+        clock.advanceBy(5L * 86_400_000L)
+        val verifyRes = repo.verifyCurrentSession(context)
+        assertTrue(verifyRes.isAllowed)
+        assertNotNull(verifyRes.activeInfo)
+        assertEquals(SubscriptionPlanTier.ONE_MONTH, verifyRes.activeInfo!!.planTier)
+        val resolvedDays = (verifyRes.activeInfo!!.expiresAt!! - verifyRes.activeInfo!!.activatedAt) / 86_400_000L
+        assertTrue("Expected ~28-31 days span (not 362d), got $resolvedDays", resolvedDays in 24L..32L)
+        assertTrue("Expected elapsedMinutes around 5 days (>= 7000), got $lastVerifyElapsedMins", lastVerifyElapsedMins >= 7000L)
+
+        db.contactDao().insertContact(
+            gamalsolutions.gamalprojects.autosavecontactscrm.database.Contact(
+                name = "عميل اختبار",
+                phone = "967770001111",
+                originalPhone = "+967770001111",
+                source = "مكالمة"
+            )
+        )
+        repo.syncAllClientsToDatabase(context)
+        assertTrue("Expected client sync elapsedMinutes >= 7000, got $lastClientSyncElapsedMins", lastClientSyncElapsedMins >= 7000L)
+    }
+
+    @Test
+    fun `explicit account sync rejects missing phone or email even on free tier and migration saves email to database`() = runTest {
+        val baseNow = 1_785_000_000_000L
+        val clock = FakeTimeProvider(initialWallClock = baseNow)
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_sync_missing")
+        val stableUid = UserIdentityManager.getStableUserId(context)
+
+        var serverMode = "MISSING_GENERIC_200"
+        var capturedMigrationEmail: String? = null
+        var capturedMigrationRecoveryHash: String? = null
+
+        val api = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> {
+                capturedMigrationEmail = request.email
+                capturedMigrationRecoveryHash = request.recoverySecretHash
+                return when (serverMode) {
+                    "MISSING_GENERIC_200" -> Response.success(
+                        SubscriptionApiResponse(
+                            valid = true,
+                            isSubscribed = false,
+                            isActive = false
+                        )
+                    )
+                    "FOUND_RECOVERABLE" -> Response.success(
+                        SubscriptionApiResponse(
+                            valid = true,
+                            isSubscribed = true,
+                            isActive = true,
+                            accountExists = true,
+                            code = "RECOVER-1M",
+                            durationMonths = 1,
+                            expiresAt = baseNow + 28L * 86_400_000L,
+                            phone = request.phone,
+                            accountId = request.accountId,
+                            boundUserId = stableUid
+                        )
+                    )
+                    else -> Response.success(SubscriptionApiResponse(valid = true, isSubscribed = true, isActive = true))
+                }
+            }
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = false))
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> = when (serverMode) {
+                "MISSING_GENERIC_200" -> Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = false,
+                        isActive = false
+                    )
+                )
+                else -> Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        accountExists = true,
+                        code = "RECOVER-1M",
+                        durationMonths = 1,
+                        expiresAt = baseNow + 28L * 86_400_000L,
+                        phone = request.phone,
+                        accountId = request.accountId,
+                        boundUserId = stableUid
+                    )
+                )
+            }
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+        }
+
+        val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
+
+        // 1. Even with 0 contacts (free tier not exhausted), entering an unconfirmed/nonexistent phone during sync MUST surface "غير موجود في قاعدة البيانات"
+        val missingOutcome = repo.verifyCurrentSession(context, rawAccountInput = "967779999999")
+        assertNotNull("Expected errorMessage for missing phone in DB", missingOutcome.errorMessage)
+        assertTrue(
+            "Expected 'غير موجود' message, got: ${missingOutcome.errorMessage}",
+            missingOutcome.errorMessage!!.contains("غير موجود")
+        )
+        assertNull(missingOutcome.activeInfo)
+
+        // 2. When backend confirms the phone exists and has an active 1-month plan -> recovers cleanly as ONE_MONTH
+        serverMode = "FOUND_RECOVERABLE"
+        val recoveredOutcome = repo.verifyCurrentSession(context, rawAccountInput = "967771234567")
+        assertNull(recoveredOutcome.errorMessage)
+        assertNotNull(recoveredOutcome.activeInfo)
+        assertEquals(SubscriptionPlanTier.ONE_MONTH, recoveredOutcome.activeInfo!!.planTier)
+
+        // 3. Migration binding MUST send email + recoverySecretHash to backend and succeed on 200 OK when saving new recovery email
+        UserIdentityManager.upsertIdentityProfileOnly(
+            db = db,
+            snapshot = UserIdentityManager.getCachedSnapshot(context, baseNow),
+            activeCode = "RECOVER-1M"
+        )
+        serverMode = "SAVE_NEW_EMAIL_200"
+        val migSaved = repo.completeExistingUserMigration(context, "saved-recovery@example.com")
+        assertTrue("Expected MigrationBindingResult.Success, got $migSaved", migSaved is MigrationBindingResult.Success)
+        assertEquals("saved-recovery@example.com", (migSaved as MigrationBindingResult.Success).accountId)
+        assertEquals("saved-recovery@example.com", capturedMigrationEmail)
+        assertFalse(capturedMigrationRecoveryHash.isNullOrBlank())
+    }
+
 
     private fun stubApi(code: String, expiresAt: Long): SubscriptionApiService = object : SubscriptionApiService {
         override suspend fun connectAndSyncUser(

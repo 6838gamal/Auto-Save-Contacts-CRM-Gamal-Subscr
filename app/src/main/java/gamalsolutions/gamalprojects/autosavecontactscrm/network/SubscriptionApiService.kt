@@ -146,6 +146,122 @@ class FlexibleLongAdapterFactory : JsonAdapter.Factory {
     }
 }
 
+class FlexibleIntAdapterFactory : JsonAdapter.Factory {
+    override fun create(type: Type, annotations: MutableSet<out Annotation>, moshi: Moshi): JsonAdapter<*>? {
+        if (annotations.isNotEmpty()) return null
+        val raw = Types.getRawType(type)
+        if (raw == Int::class.javaPrimitiveType) {
+            return object : JsonAdapter<Int>() {
+                override fun fromJson(reader: JsonReader): Int = readFlexibleInt(reader) ?: 0
+                override fun toJson(writer: JsonWriter, value: Int?) {
+                    writer.value(value ?: 0)
+                }
+            }
+        }
+        if (raw == Int::class.javaObjectType) {
+            return object : JsonAdapter<Int?>() {
+                override fun fromJson(reader: JsonReader): Int? = readFlexibleInt(reader)
+                override fun toJson(writer: JsonWriter, value: Int?) {
+                    if (value == null) writer.nullValue() else writer.value(value)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun readFlexibleInt(reader: JsonReader): Int? {
+        return when (reader.peek()) {
+            JsonReader.Token.NULL -> reader.nextNull<Int?>()
+            JsonReader.Token.NUMBER -> {
+                val raw = reader.nextString().trim()
+                raw.toIntOrNull() ?: raw.toDoubleOrNull()?.toInt()
+            }
+            JsonReader.Token.STRING -> {
+                val raw = reader.nextString().trim()
+                if (raw.isEmpty()) null else (raw.toIntOrNull() ?: raw.toDoubleOrNull()?.toInt())
+            }
+            else -> {
+                reader.skipValue()
+                null
+            }
+        }
+    }
+}
+
+class FlexibleBooleanAdapterFactory : JsonAdapter.Factory {
+    override fun create(type: Type, annotations: MutableSet<out Annotation>, moshi: Moshi): JsonAdapter<*>? {
+        if (annotations.isNotEmpty()) return null
+        val raw = Types.getRawType(type)
+        if (raw == Boolean::class.javaPrimitiveType) {
+            return object : JsonAdapter<Boolean>() {
+                override fun fromJson(reader: JsonReader): Boolean = readFlexibleBoolean(reader) ?: false
+                override fun toJson(writer: JsonWriter, value: Boolean?) {
+                    writer.value(value ?: false)
+                }
+            }
+        }
+        if (raw == Boolean::class.javaObjectType) {
+            return object : JsonAdapter<Boolean?>() {
+                override fun fromJson(reader: JsonReader): Boolean? = readFlexibleBoolean(reader)
+                override fun toJson(writer: JsonWriter, value: Boolean?) {
+                    if (value == null) writer.nullValue() else writer.value(value)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun readFlexibleBoolean(reader: JsonReader): Boolean? {
+        return when (reader.peek()) {
+            JsonReader.Token.NULL -> reader.nextNull<Boolean?>()
+            JsonReader.Token.BOOLEAN -> reader.nextBoolean()
+            JsonReader.Token.NUMBER -> {
+                val raw = reader.nextString().trim()
+                (raw.toDoubleOrNull() ?: 0.0) != 0.0
+            }
+            JsonReader.Token.STRING -> {
+                when (reader.nextString().trim().lowercase(Locale.US)) {
+                    "true", "1", "yes", "y", "active", "valid", "subscribed" -> true
+                    "false", "0", "no", "n", "inactive", "invalid" -> false
+                    else -> null
+                }
+            }
+            else -> {
+                reader.skipValue()
+                null
+            }
+        }
+    }
+}
+
+class NullSafeStringAdapterFactory : JsonAdapter.Factory {
+    override fun create(type: Type, annotations: MutableSet<out Annotation>, moshi: Moshi): JsonAdapter<*>? {
+        if (annotations.isNotEmpty()) return null
+        val raw = Types.getRawType(type)
+        if (raw != String::class.java) return null
+        return object : JsonAdapter<String>() {
+            override fun fromJson(reader: JsonReader): String {
+                return when (reader.peek()) {
+                    JsonReader.Token.NULL -> {
+                        reader.nextNull<String?>()
+                        ""
+                    }
+                    JsonReader.Token.STRING, JsonReader.Token.NUMBER -> reader.nextString()
+                    JsonReader.Token.BOOLEAN -> reader.nextBoolean().toString()
+                    else -> {
+                        reader.skipValue()
+                        ""
+                    }
+                }
+            }
+
+            override fun toJson(writer: JsonWriter, value: String?) {
+                if (value == null) writer.nullValue() else writer.value(value)
+            }
+        }
+    }
+}
+
 data class ServerEndpointConfig(
     val baseUrl: String,
     val authParamName: String?,
@@ -309,9 +425,13 @@ data class SubscriptionConnectRequest(
     @Json(name = "subscription_started_at") val subscriptionStartedAt: Long? = null,
     @Json(name = "subscription_expires_at") val subscriptionExpiresAt: Long? = null,
     @Json(name = "account_id") val accountId: String? = null,
+    @Json(name = "bound_account_id") val boundAccountId: String? = null,
     @Json(name = "account_type") val accountType: String? = null,
     @Json(name = "email") val email: String? = null,
-    @Json(name = "phone") val phone: String? = null
+    @Json(name = "phone") val phone: String? = null,
+    @Json(name = "recovery_secret_hash") val recoverySecretHash: String? = null,
+    @Json(name = "account_status") val accountStatus: String? = null,
+    @Json(name = "restore_count") val restoreCount: Int? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -329,10 +449,19 @@ data class SubscriptionActivateRequest(
     @Json(name = "network_type") val networkType: String,
     @Json(name = "saved_contacts_count") val savedContactsCount: Int = 0,
     @Json(name = "app_version") val appVersion: String = "1.0",
+    @Json(name = "elapsed_minutes") val elapsedMinutes: Long? = null,
+    @Json(name = "elapsed_seconds") val elapsedSeconds: Long? = null,
+    @Json(name = "remaining_minutes") val remainingMinutes: Long? = null,
+    @Json(name = "remaining_seconds") val remainingSeconds: Long? = null,
+    @Json(name = "subscription_started_at") val subscriptionStartedAt: Long? = null,
+    @Json(name = "subscription_expires_at") val subscriptionExpiresAt: Long? = null,
     @Json(name = "account_id") val accountId: String? = null,
+    @Json(name = "bound_account_id") val boundAccountId: String? = null,
     @Json(name = "account_type") val accountType: String? = null,
     @Json(name = "email") val email: String? = null,
-    @Json(name = "phone") val phone: String? = null
+    @Json(name = "phone") val phone: String? = null,
+    @Json(name = "recovery_secret_hash") val recoverySecretHash: String? = null,
+    @Json(name = "account_status") val accountStatus: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -354,9 +483,12 @@ data class SubscriptionVerifyRequest(
     @Json(name = "subscription_started_at") val subscriptionStartedAt: Long? = null,
     @Json(name = "subscription_expires_at") val subscriptionExpiresAt: Long? = null,
     @Json(name = "account_id") val accountId: String? = null,
+    @Json(name = "bound_account_id") val boundAccountId: String? = null,
     @Json(name = "account_type") val accountType: String? = null,
     @Json(name = "email") val email: String? = null,
-    @Json(name = "phone") val phone: String? = null
+    @Json(name = "phone") val phone: String? = null,
+    @Json(name = "recovery_secret_hash") val recoverySecretHash: String? = null,
+    @Json(name = "account_status") val accountStatus: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -417,7 +549,11 @@ data class ClientSyncBatchRequest(
     @Json(name = "device_id") val deviceId: String = "",
     @Json(name = "public_ip") val publicIp: String,
     @Json(name = "plan_type") val planType: String = "FREE",
-    @Json(name = "clients") val clients: List<ClientSyncItem>
+    @Json(name = "clients") val clients: List<ClientSyncItem>,
+    @Json(name = "elapsed_minutes") val elapsedMinutes: Long? = null,
+    @Json(name = "elapsed_seconds") val elapsedSeconds: Long? = null,
+    @Json(name = "remaining_minutes") val remainingMinutes: Long? = null,
+    @Json(name = "remaining_seconds") val remainingSeconds: Long? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -426,6 +562,8 @@ data class SubscriptionApiResponse(
     @Json(name = "is_subscribed") val isSubscribed: Boolean = false,
     @Json(name = "is_active") val isActive: Boolean = false,
     @Json(name = "is_trial") val isTrial: Boolean = false,
+    @Json(name = "success") val success: Boolean? = null,
+    @Json(name = "ok") val ok: Boolean? = null,
     @Json(name = "status") val status: String = "",
     @Json(name = "message") val message: String = "",
     @Json(name = "code") val code: String = "",
@@ -439,6 +577,13 @@ data class SubscriptionApiResponse(
     @Json(name = "package_name") val packageName: String? = null,
     @Json(name = "package_label") val packageLabel: String? = null,
     @Json(name = "packageLabel") val packageLabelCamel: String? = null,
+    @Json(name = "label") val label: String? = null,
+    @Json(name = "title") val title: String? = null,
+    @Json(name = "name") val name: String? = null,
+    @Json(name = "plan_id") val planId: String? = null,
+    @Json(name = "planId") val planIdCamel: String? = null,
+    @Json(name = "subscription_tier") val subscriptionTier: String? = null,
+    @Json(name = "subscriptionTier") val subscriptionTierCamel: String? = null,
     @Json(name = "plan_type") val planType: String? = null,
     @Json(name = "planType") val planTypeCamel: String? = null,
     @Json(name = "package_type") val packageType: String? = null,
@@ -470,13 +615,23 @@ data class SubscriptionApiResponse(
     @Json(name = "durationMonths") val durationMonthsCamel: Int = 0,
     @Json(name = "plan_months") val planMonths: Int = 0,
     @Json(name = "subscription_months") val subscriptionMonths: Int = 0,
+    @Json(name = "valid_months") val validMonths: Int = 0,
+    @Json(name = "total_months") val totalMonths: Int = 0,
     @Json(name = "duration_days") val durationDays: Int = 0,
     @Json(name = "durationDays") val durationDaysCamel: Int = 0,
     @Json(name = "days") val days: Int = 0,
     @Json(name = "plan_days") val planDays: Int = 0,
+    @Json(name = "valid_days") val validDays: Int = 0,
+    @Json(name = "total_days") val totalDays: Int = 0,
     @Json(name = "duration_minutes") val durationMinutes: Long = 0L,
     @Json(name = "durationMinutes") val durationMinutesCamel: Long = 0L,
     @Json(name = "minutes") val minutes: Long = 0L,
+    @Json(name = "is_monthly") val isMonthly: Boolean? = null,
+    @Json(name = "monthly") val monthly: Boolean? = null,
+    @Json(name = "is_annual") val isAnnual: Boolean? = null,
+    @Json(name = "annual") val annual: Boolean? = null,
+    @Json(name = "is_yearly") val isYearly: Boolean? = null,
+    @Json(name = "yearly") val yearly: Boolean? = null,
     @Json(name = "remaining_seconds") val remainingSeconds: Long? = null,
     @Json(name = "remainingSeconds") val remainingSecondsCamel: Long? = null,
     @Json(name = "expires_in_seconds") val expiresInSeconds: Long? = null,
@@ -489,6 +644,8 @@ data class SubscriptionApiResponse(
     @Json(name = "remainingDays") val remainingDaysCamel: Int? = null,
     @Json(name = "expires_in_days") val expiresInDays: Int? = null,
     @Json(name = "expiresInDays") val expiresInDaysCamel: Int? = null,
+    @Json(name = "elapsed_minutes") val elapsedMinutes: Long? = null,
+    @Json(name = "elapsed_seconds") val elapsedSeconds: Long? = null,
     @Json(name = "is_lifetime") val isLifetime: Boolean = false,
     @Json(name = "max_contacts") val maxContacts: Int? = null,
     @Json(name = "used_contacts") val usedContacts: Int = 0,
@@ -517,11 +674,18 @@ data class SubscriptionApiResponse(
     @Json(name = "enforce_ip_lock") val enforceIpLock: Boolean? = null,
     @Json(name = "prevent_duplicate_per_device") val preventDuplicatePerDevice: Boolean? = null,
     @Json(name = "account_id") val accountId: String? = null,
+    @Json(name = "bound_account_id") val boundAccountId: String? = null,
     @Json(name = "accountId") val accountIdCamel: String? = null,
     @Json(name = "account_type") val accountType: String? = null,
     @Json(name = "account_status") val accountStatus: String? = null,
+    @Json(name = "recovery_secret_hash") val recoverySecretHash: String? = null,
+    @Json(name = "recoverySecretHash") val recoverySecretHashCamel: String? = null,
     @Json(name = "email") val email: String? = null,
+    @Json(name = "registered_email") val registeredEmail: String? = null,
+    @Json(name = "user_email") val userEmail: String? = null,
     @Json(name = "phone") val phone: String? = null,
+    @Json(name = "registered_phone") val registeredPhone: String? = null,
+    @Json(name = "user_phone") val userPhone: String? = null,
     @Json(name = "account_exists") val accountExists: Boolean? = null,
     @Json(name = "accountExists") val accountExistsCamel: Boolean? = null,
     @Json(name = "account_found") val accountFound: Boolean? = null,
@@ -530,12 +694,91 @@ data class SubscriptionApiResponse(
     @Json(name = "userExists") val userExistsCamel: Boolean? = null,
     @Json(name = "exists") val exists: Boolean? = null,
     @Json(name = "found") val found: Boolean? = null,
+    @Json(name = "matched") val matched: Boolean? = null,
+    @Json(name = "verified") val verified: Boolean? = null,
+    @Json(name = "is_verified") val isVerified: Boolean? = null,
+    @Json(name = "account_verified") val accountVerified: Boolean? = null,
     @Json(name = "is_registered") val isRegistered: Boolean? = null,
     @Json(name = "isRegistered") val isRegisteredCamel: Boolean? = null,
     @Json(name = "error") val error: String? = null,
     @Json(name = "error_code") val errorCode: String? = null,
-    @Json(name = "errorCode") val errorCodeCamel: String? = null
+    @Json(name = "errorCode") val errorCodeCamel: String? = null,
+    @Json(name = "data") val data: SubscriptionApiResponse? = null,
+    @Json(name = "subscription") val subscription: SubscriptionApiResponse? = null,
+    @Json(name = "account") val account: SubscriptionApiResponse? = null,
+    @Json(name = "user") val user: SubscriptionApiResponse? = null
 ) {
+    fun unwrapped(): SubscriptionApiResponse {
+        val nested = listOfNotNull(subscription, data, account, user)
+        if (nested.isEmpty()) return this
+        var merged = this
+        for (n in nested) {
+            val child = n.unwrapped()
+            merged = merged.copy(
+                valid = merged.valid || child.valid,
+                isSubscribed = merged.isSubscribed || child.isSubscribed,
+                isActive = merged.isActive || child.isActive,
+                isTrial = merged.isTrial || child.isTrial,
+                success = merged.success ?: child.success,
+                ok = merged.ok ?: child.ok,
+                status = merged.status.ifBlank { child.status },
+                message = merged.message.ifBlank { child.message },
+                code = merged.resolvedCode().ifBlank { child.resolvedCode() },
+                planLabel = merged.resolvedPlanLabel().ifBlank { child.resolvedPlanLabel() },
+                planType = merged.planType?.takeIf { it.isNotBlank() } ?: child.planType,
+                plan = merged.plan?.takeIf { it.isNotBlank() } ?: child.plan,
+                codeType = merged.codeType?.takeIf { it.isNotBlank() } ?: child.codeType,
+                subscriptionPlan = merged.subscriptionPlan?.takeIf { it.isNotBlank() } ?: child.subscriptionPlan,
+                subscriptionDuration = merged.subscriptionDuration?.takeIf { it.isNotBlank() } ?: child.subscriptionDuration,
+                planId = merged.planId?.takeIf { it.isNotBlank() } ?: child.planId,
+                subscriptionTier = merged.subscriptionTier?.takeIf { it.isNotBlank() } ?: child.subscriptionTier,
+                duration = merged.duration ?: child.duration,
+                durationMonths = maxOf(merged.resolvedDurationMonths(), child.resolvedDurationMonths()),
+                durationDays = maxOf(merged.resolvedDurationDays(), child.resolvedDurationDays()),
+                durationMinutes = maxOf(merged.resolvedDurationMinutes(), child.resolvedDurationMinutes()),
+                isMonthly = merged.isMonthly ?: child.isMonthly,
+                monthly = merged.monthly ?: child.monthly,
+                isAnnual = merged.isAnnual ?: child.isAnnual,
+                annual = merged.annual ?: child.annual,
+                isYearly = merged.isYearly ?: child.isYearly,
+                yearly = merged.yearly ?: child.yearly,
+                remainingSeconds = merged.remainingSeconds ?: child.remainingSeconds,
+                remainingMinutes = merged.remainingMinutes ?: child.remainingMinutes,
+                remainingDays = merged.remainingDays ?: child.remainingDays,
+                isLifetime = merged.isLifetime || child.isLifetime,
+                maxContacts = merged.maxContacts?.takeIf { it > 0 } ?: child.maxContacts?.takeIf { it > 0 },
+                usedContacts = maxOf(merged.usedContacts, child.usedContacts),
+                deletedContactsCount = maxOf(merged.deletedContactsCount, child.deletedContactsCount),
+                freeContactsUsed = maxOf(merged.freeContactsUsed, child.freeContactsUsed),
+                freeContactsLimit = merged.freeContactsLimit ?: child.freeContactsLimit,
+                freeTierExhausted = merged.freeTierExhausted || child.freeTierExhausted,
+                activatedAt = merged.resolvedActivatedAt() ?: child.resolvedActivatedAt(),
+                expiresAt = merged.resolvedExpiresAt() ?: child.resolvedExpiresAt(),
+                boundUserId = merged.boundUserId?.takeIf { it.isNotBlank() } ?: child.boundUserId,
+                boundIp = merged.boundIp?.takeIf { it.isNotBlank() } ?: child.boundIp,
+                deviceId = merged.deviceId?.takeIf { it.isNotBlank() } ?: child.deviceId,
+                enforceIpLock = merged.enforceIpLock ?: child.enforceIpLock,
+                preventDuplicatePerDevice = merged.preventDuplicatePerDevice ?: child.preventDuplicatePerDevice,
+                accountId = merged.resolvedAccountId() ?: child.resolvedAccountId(),
+                boundAccountId = merged.boundAccountId?.takeIf { it.isNotBlank() } ?: child.boundAccountId,
+                accountType = merged.accountType?.takeIf { it.isNotBlank() } ?: child.accountType,
+                accountStatus = merged.accountStatus?.takeIf { it.isNotBlank() } ?: child.accountStatus,
+                recoverySecretHash = merged.resolvedRecoverySecretHash() ?: child.resolvedRecoverySecretHash(),
+                email = merged.resolvedEmail() ?: child.resolvedEmail(),
+                phone = merged.resolvedPhone() ?: child.resolvedPhone(),
+                accountExists = merged.resolvedAccountExistsFlag() ?: child.resolvedAccountExistsFlag(),
+                error = merged.error?.takeIf { it.isNotBlank() } ?: child.error,
+                errorCode = (merged.errorCode ?: merged.errorCodeCamel)?.takeIf { it.isNotBlank() }
+                    ?: (child.errorCode ?: child.errorCodeCamel),
+                data = null,
+                subscription = null,
+                account = null,
+                user = null
+            )
+        }
+        return merged
+    }
+
     fun resolvedCode(): String = listOfNotNull(
         code,
         activeCode,
@@ -567,11 +810,26 @@ data class SubscriptionApiResponse(
         planName,
         packageName,
         packageLabel,
-        packageLabelCamel
+        packageLabelCamel,
+        label,
+        title,
+        name
     ).firstOrNull { it.isNotBlank() }?.trim().orEmpty()
 
     fun resolvedAccountId(): String? = accountId?.trim()?.takeIf { it.isNotBlank() }
+        ?: boundAccountId?.trim()?.takeIf { it.isNotBlank() }
         ?: accountIdCamel?.trim()?.takeIf { it.isNotBlank() }
+
+    fun resolvedRecoverySecretHash(): String? = recoverySecretHash?.trim()?.takeIf { it.isNotBlank() }
+        ?: recoverySecretHashCamel?.trim()?.takeIf { it.isNotBlank() }
+
+    fun resolvedEmail(): String? = listOfNotNull(email, registeredEmail, userEmail)
+        .map { it.trim().lowercase(Locale.US) }
+        .firstOrNull { it.contains('@') }
+
+    fun resolvedPhone(): String? = listOfNotNull(phone, registeredPhone, userPhone)
+        .map { it.trim() }
+        .firstOrNull { it.any(Char::isDigit) }
 
     fun resolvedErrorMessage(): String = listOfNotNull(
         message.takeIf { it.isNotBlank() },
@@ -588,9 +846,22 @@ data class SubscriptionApiResponse(
         ?: isRegisteredCamel
         ?: exists
         ?: found
+        ?: matched
+        ?: accountVerified
+        ?: verified
+        ?: isVerified
 
     fun isAccountExplicitlyMissingInDb(): Boolean {
         if (resolvedAccountExistsFlag() == false) return true
+        if (success == false || ok == false) {
+            val combinedMsg = "${status} ${(errorCode ?: errorCodeCamel).orEmpty()} ${resolvedErrorMessage()}".lowercase(Locale.US)
+            if (combinedMsg.contains("not") || combinedMsg.contains("missing") || combinedMsg.contains("unknown") ||
+                combinedMsg.contains("غير موجود") || combinedMsg.contains("لا يوجد") ||
+                combinedMsg.contains("غير مسجل") || combinedMsg.contains("لم يتم العثور")
+            ) {
+                return true
+            }
+        }
         val statusNorm = status.trim().lowercase(Locale.US)
         val errCodeNorm = (errorCode ?: errorCodeCamel).orEmpty().trim().lowercase(Locale.US)
         val explicitAccountNotFoundTokens = setOf(
@@ -599,32 +870,43 @@ data class SubscriptionApiResponse(
             "email_not_found",
             "phone_not_found",
             "unregistered",
+            "not_registered",
             "no_account",
             "missing_account",
             "account_missing",
-            "unknown_account"
+            "unknown_account",
+            "unknown_user",
+            "invalid_account"
         )
         if (statusNorm in explicitAccountNotFoundTokens || errCodeNorm in explicitAccountNotFoundTokens) return true
         val msgLower = resolvedErrorMessage().lowercase(Locale.US)
         val mentionsCodeOnly = (msgLower.contains("كود") || msgLower.contains("code")) &&
             !(msgLower.contains("email") || msgLower.contains("phone") || msgLower.contains("account") ||
-                msgLower.contains("بريد") || msgLower.contains("إيميل") || msgLower.contains("ايميل") ||
-                msgLower.contains("رقم") || msgLower.contains("هاتف") || msgLower.contains("حساب"))
+                msgLower.contains("user") || msgLower.contains("بريد") || msgLower.contains("إيميل") ||
+                msgLower.contains("ايميل") || msgLower.contains("رقم") || msgLower.contains("هاتف") ||
+                msgLower.contains("حساب") || msgLower.contains("مستخدم"))
         if ((statusNorm == "not_found" || errCodeNorm == "not_found") && !mentionsCodeOnly) {
             return true
         }
+        val mentionsAccountWord = msgLower.contains("البريد") || msgLower.contains("الإيميل") ||
+            msgLower.contains("الايميل") || msgLower.contains("الرقم") || msgLower.contains("الهاتف") ||
+            msgLower.contains("الحساب") || msgLower.contains("المستخدم") ||
+            msgLower.contains("email") || msgLower.contains("phone") ||
+            msgLower.contains("account") || msgLower.contains("user")
         return msgLower.contains("account not found") ||
             msgLower.contains("user not found") ||
             msgLower.contains("email not found") ||
             msgLower.contains("phone not found") ||
             msgLower.contains("not registered") ||
-            msgLower.contains("does not exist in") ||
+            msgLower.contains("does not exist") ||
             msgLower.contains("no such account") ||
+            msgLower.contains("no such user") ||
             msgLower.contains("غير موجود في قاعدة البيانات") ||
             msgLower.contains("لا يوجد في قاعدة البيانات") ||
             msgLower.contains("غير مسجل في قاعدة البيانات") ||
-            (msgLower.contains("غير موجود") && (msgLower.contains("البريد") || msgLower.contains("الإيميل") || msgLower.contains("الايميل") || msgLower.contains("الرقم") || msgLower.contains("الهاتف") || msgLower.contains("الحساب"))) ||
-            (msgLower.contains("لا يوجد") && (msgLower.contains("البريد") || msgLower.contains("الإيميل") || msgLower.contains("الايميل") || msgLower.contains("الرقم") || msgLower.contains("الهاتف") || msgLower.contains("الحساب")))
+            ((msgLower.contains("غير موجود") || msgLower.contains("لا يوجد") ||
+                msgLower.contains("غير مسجل") || msgLower.contains("لم يتم العثور") ||
+                msgLower.contains("غير متوفر") || msgLower.contains("not found")) && mentionsAccountWord)
     }
 
     fun doesEnteredAccountMismatchServer(
@@ -645,8 +927,8 @@ data class SubscriptionApiResponse(
             else -> null
         }
 
-        val srvEmail = email?.trim()?.lowercase(Locale.US)?.takeIf { it.contains('@') }
-        val srvPhone = phone?.trim()?.takeIf { it.any(Char::isDigit) }
+        val srvEmail = resolvedEmail()
+        val srvPhone = resolvedPhone()
         val srvAcctRaw = resolvedAccountId()
             ?.takeIf { !it.equals("pending", ignoreCase = true) && !it.startsWith("USR-", ignoreCase = true) }
 
@@ -666,6 +948,48 @@ data class SubscriptionApiResponse(
             return true
         }
         return false
+    }
+
+    fun isServerConfirmingEnteredAccount(
+        enteredAccountId: String,
+        enteredAccountType: String
+    ): Boolean {
+        if (resolvedAccountExistsFlag() == false || isAccountExplicitlyMissingInDb()) return false
+        if (doesEnteredAccountMismatchServer(enteredAccountId, enteredAccountType)) return false
+        if (resolvedAccountExistsFlag() == true) return true
+
+        val cleanEntered = enteredAccountId.trim()
+        if (cleanEntered.isBlank()) return false
+
+        val enteredEmail = when (enteredAccountType) {
+            "email" -> cleanEntered.lowercase(Locale.US)
+            "both" -> cleanEntered.substringBefore('|').trim().lowercase(Locale.US)
+            else -> null
+        }
+        val enteredPhone = when (enteredAccountType) {
+            "phone" -> cleanEntered
+            "both" -> cleanEntered.substringAfter('|', "").trim().takeIf { it.isNotBlank() }
+            else -> null
+        }
+
+        val srvEmail = resolvedEmail()
+        val srvPhone = resolvedPhone()
+        val srvAcctRaw = resolvedAccountId()
+            ?.takeIf { !it.equals("pending", ignoreCase = true) && !it.startsWith("USR-", ignoreCase = true) }
+        val srvAcctParts = srvAcctRaw?.split('|', ',')?.map { it.trim() }?.filter { it.isNotBlank() }.orEmpty()
+        val effectiveSrvEmail = srvEmail ?: srvAcctParts.firstOrNull { it.contains('@') }?.lowercase(Locale.US)
+        val effectiveSrvPhone = srvPhone ?: srvAcctParts.firstOrNull { !it.contains('@') && it.count(Char::isDigit) >= 7 }
+
+        val emailConfirmed = enteredEmail != null && effectiveSrvEmail != null && enteredEmail == effectiveSrvEmail
+        val phoneConfirmed = enteredPhone != null && effectiveSrvPhone != null &&
+            gamalsolutions.gamalprojects.autosavecontactscrm.managers.PhoneNumberUtils.areNumbersEqual(enteredPhone, effectiveSrvPhone)
+
+        return when (enteredAccountType) {
+            "both" -> emailConfirmed && phoneConfirmed
+            "email" -> emailConfirmed
+            "phone" -> phoneConfirmed
+            else -> emailConfirmed || phoneConfirmed
+        }
     }
 
     private fun durationText(): String? = when (val raw = duration) {
@@ -711,6 +1035,10 @@ data class SubscriptionApiResponse(
         subscriptionType,
         plan,
         tier,
+        planId,
+        planIdCamel,
+        subscriptionTier,
+        subscriptionTierCamel,
         period,
         subscriptionPeriod,
         subscriptionPeriodCamel,
@@ -728,8 +1056,19 @@ data class SubscriptionApiResponse(
     ).filter { it.isNotBlank() }.joinToString(" ")
 
     fun resolvedDurationMonths(): Int {
-        val explicit = maxOf(durationMonths, months, durationMonthsCamel, planMonths, subscriptionMonths, mapIntField("months", "duration_months", "durationMonths"))
+        val explicit = maxOf(
+            durationMonths,
+            months,
+            durationMonthsCamel,
+            planMonths,
+            subscriptionMonths,
+            validMonths,
+            totalMonths,
+            mapIntField("months", "duration_months", "durationMonths")
+        )
         if (explicit > 0) return explicit
+        if (isMonthly == true || monthly == true) return 1
+        if (isAnnual == true || annual == true || isYearly == true || yearly == true) return 12
         val unitHint = "${durationType.orEmpty()} ${durationUnit.orEmpty()} ${durationUnitCamel.orEmpty()} ${period.orEmpty()} ${subscriptionPeriod.orEmpty()} ${subscriptionPeriodCamel.orEmpty()} ${billingCycle.orEmpty()} ${interval.orEmpty()} ${mapStringField("unit", "type", "interval").orEmpty()}".uppercase()
         val unitCount = maxOf(durationValue, durationValueCamel, intervalCount, intervalCountCamel, mapIntField("value", "count", "amount"))
         if (unitCount > 0 && (unitHint.contains("MONTH") || unitHint.contains("شهر"))) {
@@ -750,7 +1089,15 @@ data class SubscriptionApiResponse(
     }
 
     fun resolvedDurationDays(): Int {
-        val explicit = maxOf(durationDays, durationDaysCamel, days, planDays, mapIntField("days", "duration_days", "durationDays"))
+        val explicit = maxOf(
+            durationDays,
+            durationDaysCamel,
+            days,
+            planDays,
+            validDays,
+            totalDays,
+            mapIntField("days", "duration_days", "durationDays")
+        )
         if (explicit > 0) return explicit
         val unitHint = "${durationType.orEmpty()} ${durationUnit.orEmpty()} ${durationUnitCamel.orEmpty()} ${period.orEmpty()} ${subscriptionPeriod.orEmpty()} ${subscriptionPeriodCamel.orEmpty()} ${billingCycle.orEmpty()} ${interval.orEmpty()} ${mapStringField("unit", "type", "interval").orEmpty()}".uppercase()
         val unitCount = maxOf(durationValue, durationValueCamel, intervalCount, intervalCountCamel, mapIntField("value", "count", "amount"))
@@ -799,7 +1146,12 @@ data class SubscriptionApiResponse(
 
     companion object {
         private val errorMoshi: Moshi by lazy {
-            Moshi.Builder().add(FlexibleLongAdapterFactory()).build()
+            Moshi.Builder()
+                .add(NullSafeStringAdapterFactory())
+                .add(FlexibleIntAdapterFactory())
+                .add(FlexibleBooleanAdapterFactory())
+                .add(FlexibleLongAdapterFactory())
+                .build()
         }
         private val errorAdapter by lazy {
             errorMoshi.adapter(SubscriptionApiResponse::class.java)
@@ -809,7 +1161,7 @@ data class SubscriptionApiResponse(
             val trimmed = rawJson?.trim().orEmpty()
             if (trimmed.isBlank() || !trimmed.startsWith("{")) return null
             return try {
-                errorAdapter.fromJson(trimmed)
+                errorAdapter.fromJson(trimmed)?.unwrapped()
             } catch (_: Exception) {
                 null
             }
@@ -926,6 +1278,9 @@ interface SubscriptionApiService {
                     .build()
 
                 val moshi = Moshi.Builder()
+                    .add(NullSafeStringAdapterFactory())
+                    .add(FlexibleIntAdapterFactory())
+                    .add(FlexibleBooleanAdapterFactory())
                     .add(FlexibleLongAdapterFactory())
                     .build()
 

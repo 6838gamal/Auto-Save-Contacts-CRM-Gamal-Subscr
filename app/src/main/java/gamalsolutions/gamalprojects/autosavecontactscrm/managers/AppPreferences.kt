@@ -4,11 +4,27 @@ import android.content.Context
 import android.os.Build
 import java.util.Locale
 
+enum class ExistingContactsNamingMode(val key: String) {
+    NEW_ONLY("new_only"),
+    RENAME_MISMATCHED("rename_mismatched");
+
+    companion object {
+        fun fromKey(raw: String?): ExistingContactsNamingMode {
+            return if (raw?.trim().equals(RENAME_MISMATCHED.key, ignoreCase = true)) {
+                RENAME_MISMATCHED
+            } else {
+                NEW_ONLY
+            }
+        }
+    }
+}
+
 object AppPreferences {
     private const val PREFS_NAME = "crm_app_preferences"
     private const val KEY_DARK_MODE = "app_theme_dark"
     private const val KEY_LANGUAGE = "app_language"
     private const val KEY_CONTACT_PREFIX = "contact_name_prefix"
+    private const val KEY_EXISTING_CONTACTS_NAMING_MODE = "existing_contacts_naming_mode"
 
     const val DEFAULT_CONTACT_PREFIX = "عميل"
     const val DEFAULT_CONTACT_PREFIX_EN = "Client"
@@ -96,5 +112,28 @@ object AppPreferences {
     fun formatContactName(prefix: String, sequenceId: Int): String {
         val safePrefix = prefix.trim().takeIf { it.isNotBlank() } ?: DEFAULT_CONTACT_PREFIX
         return "$safePrefix $sequenceId"
+    }
+
+    fun matchesAppNamingFormat(displayName: String?, prefix: String): Boolean {
+        val trimmedName = displayName?.trim()?.takeIf { it.isNotBlank() } ?: return false
+        val safePrefix = prefix.trim().takeIf { it.isNotBlank() } ?: DEFAULT_CONTACT_PREFIX
+        val regex = Regex("^${Regex.escape(safePrefix)}\\s+\\d+$")
+        return regex.matches(trimmedName)
+    }
+
+    fun hasExistingContactsNamingModePreference(context: Context): Boolean =
+        prefs(context).contains(KEY_EXISTING_CONTACTS_NAMING_MODE)
+
+    fun getExistingContactsNamingMode(context: Context): ExistingContactsNamingMode {
+        val raw = prefs(context).getString(KEY_EXISTING_CONTACTS_NAMING_MODE, null)
+        return ExistingContactsNamingMode.fromKey(raw)
+    }
+
+    fun setExistingContactsNamingMode(
+        context: Context,
+        mode: ExistingContactsNamingMode
+    ): ExistingContactsNamingMode {
+        prefs(context).edit().putString(KEY_EXISTING_CONTACTS_NAMING_MODE, mode.key).apply()
+        return mode
     }
 }

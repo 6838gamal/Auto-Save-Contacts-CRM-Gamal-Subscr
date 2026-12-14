@@ -14,9 +14,12 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.export.ExportManager
 import gamalsolutions.gamalprojects.autosavecontactscrm.export.ShareChannel
 import gamalsolutions.gamalprojects.autosavecontactscrm.export.ShareOutcome
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.AppPreferences
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ContactsManager
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ExistingContactsNamingMode
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.PermissionManager
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.WhatsAppMonitoringConfig
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ContactsRepository
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RenameMismatchedResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.services.AutoSaveForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
@@ -121,6 +124,13 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
     private val _nextCustomerId = MutableStateFlow(1)
     val nextCustomerId: StateFlow<Int> = _nextCustomerId.asStateFlow()
 
+    // Policy for phonebook/WhatsApp numbers already saved with names not matching app format
+    private val _existingContactsNamingMode = MutableStateFlow(AppPreferences.getExistingContactsNamingMode(application))
+    val existingContactsNamingMode: StateFlow<ExistingContactsNamingMode> = _existingContactsNamingMode.asStateFlow()
+
+    private val _isRenamingMismatchedContacts = MutableStateFlow(false)
+    val isRenamingMismatchedContacts: StateFlow<Boolean> = _isRenamingMismatchedContacts.asStateFlow()
+
     // Gmail Sync States
     private val _gmailAccount = MutableStateFlow("")
     val gmailAccount: StateFlow<String> = _gmailAccount.asStateFlow()
@@ -162,6 +172,13 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
 
             val nextIdSetting = db.settingDao().getSetting("next_customer_id")
             _nextCustomerId.value = nextIdSetting?.value?.toIntOrNull() ?: 1
+
+            val existingModeSetting = db.settingDao().getSetting("existing_contacts_naming_mode")
+            if (existingModeSetting != null && !AppPreferences.hasExistingContactsNamingModePreference(application)) {
+                val parsedMode = ExistingContactsNamingMode.fromKey(existingModeSetting.value)
+                AppPreferences.setExistingContactsNamingMode(application, parsedMode)
+                _existingContactsNamingMode.value = parsedMode
+            }
 
             val emailSetting = db.settingDao().getSetting("gmail_account")
             if (emailSetting != null) {
@@ -353,6 +370,31 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
         return cleaned
     }
 
+    fun setExistingContactsNamingMode(mode: ExistingContactsNamingMode) {
+        val saved = AppPreferences.setExistingContactsNamingMode(getApplication(), mode)
+        _existingContactsNamingMode.value = saved
+        viewModelScope.launch {
+            db.settingDao().insertSetting(SettingEntity("existing_contacts_naming_mode", saved.key))
+        }
+    }
+
+    fun renameMismatchedSavedContactsNow(onResult: (RenameMismatchedResult) -> Unit) {
+        if (_isRenamingMismatchedContacts.value) return
+        viewModelScope.launch {
+            _isRenamingMismatchedContacts.value = true
+            try {
+                val result = repo.renameMismatchedSavedContacts(getApplication())
+                val updatedNextId = db.settingDao().getSetting("next_customer_id")?.value?.toIntOrNull()
+                if (updatedNextId != null) {
+                    _nextCustomerId.value = updatedNextId
+                }
+                onResult(result)
+            } finally {
+                _isRenamingMismatchedContacts.value = false
+            }
+        }
+    }
+
     // Actions
     fun updateContactName(contact: Contact, newName: String) {
         viewModelScope.launch {
@@ -459,6 +501,14 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
                         val prefix = db.settingDao().getSetting("contact_name_prefix")?.value?.trim()?.takeIf { it.isNotBlank() }
                             ?: AppPreferences.getContactNamePrefix(getApplication())
                         val clientName = AppPreferences.formatContactName(prefix, nextId)
+                        if (_existingContactsNamingMode.value == ExistingContactsNamingMode.RENAME_MISMATCHED &&
+                            !AppPreferences.matchesAppNamingFormat(name, prefix)
+                        ) {
+                            val nativeMatches = ContactsManager.findNativeContactsByNumber(getApplication(), phone)
+                            nativeMatches.forEach { entry ->
+                                ContactsManager.renameNativeContact(getApplication(), entry.rawContactId, clientName)
+                            }
+                        }
                         val newContact = Contact(
                             name = clientName,
                             phone = normalized,
@@ -556,7 +606,8 @@ enum class Screen {
     PERMISSIONS,
     SETTINGS,
     SUBSCRIPTION_DETAILS,
-    ACCOUNT_RECOVERY
+    ACCOUNT_RECOVERY,
+    IDENTITY_RECOVERY
 }
 
 internal fun matchesContactFilter(contact: Contact, filter: String): Boolean {

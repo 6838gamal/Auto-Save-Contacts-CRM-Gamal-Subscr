@@ -80,6 +80,7 @@ fun SubscriptionGateScreen(
     canNavigateBack: Boolean = false,
     onNavigateBack: (() -> Unit)? = null,
     onOpenRecovery: (() -> Unit)? = null,
+    onOpenIdentityRecovery: (() -> Unit)? = null,
     onUnlocked: () -> Unit
 ) {
     // Strictly prevent Back button from returning to the app when locked (e.g. after 100 contacts or expired code)
@@ -803,6 +804,26 @@ fun SubscriptionGateScreen(
                             Text(
                                 text = tr("استعادة الحساب (لدي رمز RCV)", "Recover Account (Have RCV Secret)"),
                                 fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    if (onOpenIdentityRecovery != null) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        OutlinedButton(
+                            onClick = onOpenIdentityRecovery,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("gate_open_identity_recovery_button")
+                        ) {
+                            Icon(Icons.Filled.ManageAccounts, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = tr("استعادة الهوية بعد الفورمات (بالإيميل أو الجوال)", "Recover Identity (Email / Phone)"),
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         }

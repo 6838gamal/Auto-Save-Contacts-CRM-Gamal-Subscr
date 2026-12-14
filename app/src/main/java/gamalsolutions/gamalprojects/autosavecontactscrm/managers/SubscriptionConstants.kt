@@ -69,6 +69,35 @@ object SubscriptionConstants {
         return digest.joinToString("") { "%02x".format(it) }
     }
 
+    private val SHA256_HEX_REGEX = Regex("^[a-fA-F0-9]{64}$")
+    private val PLAINTEXT_SECRET_REGEX = Regex("^RCV[\\s_-]?[A-Z0-9]{4}[\\s_-]?[A-Z0-9]{4}$", RegexOption.IGNORE_CASE)
+
+    fun isSha256HexHash(value: String?): Boolean {
+        val trimmed = value?.trim().orEmpty()
+        return trimmed.length == 64 && SHA256_HEX_REGEX.matches(trimmed)
+    }
+
+    fun isPlaintextRecoverySecret(value: String?): Boolean {
+        val trimmed = value?.trim().orEmpty()
+        if (trimmed.isBlank()) return false
+        return PLAINTEXT_SECRET_REGEX.matches(trimmed) ||
+            trimmed.startsWith("RCV-", ignoreCase = true)
+    }
+
+    /**
+     * Guarantees no unhashed plaintext `RCV-XXXX-XXXX` secret is ever persisted or transmitted.
+     * - Plaintext secrets are always converted via salted SHA-256.
+     * - Existing 64-char SHA-256 hashes are preserved in canonical lowercase hex.
+     */
+    fun sanitizeRecoverySecretHash(rawOrHash: String?): String? {
+        val trimmed = rawOrHash?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        return when {
+            isPlaintextRecoverySecret(trimmed) -> hashRecoverySecret(trimmed)
+            isSha256HexHash(trimmed) -> trimmed.lowercase(Locale.US)
+            else -> trimmed
+        }
+    }
+
     /**
      * Supports email, phone, or both (separated by ',' or '|').
      * Returns null if input is blank or malformed.

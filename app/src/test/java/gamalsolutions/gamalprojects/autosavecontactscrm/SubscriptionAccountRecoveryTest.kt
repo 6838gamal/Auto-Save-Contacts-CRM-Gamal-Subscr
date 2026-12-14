@@ -14,6 +14,11 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.managers.TimeProvider
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserIdentityManager
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserNetworkSnapshot
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.ClientSyncBatchRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.ConfirmRecoverIdentityRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.ConfirmRecoverIdentityResponse
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.RecoverIdentityRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.RecoverIdentityResponse
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.ResilientSubscriptionResponseAdapterFactory
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionActivateRequest
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionApiResponse
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionApiService
@@ -30,6 +35,7 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ActivationR
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.MigrationBindingResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ReactivationResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RestoreAccountResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.StorageCheckState
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.SubscriptionPlanTier
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.SubscriptionRepository
 import kotlinx.coroutines.flow.first
@@ -501,6 +507,18 @@ class SubscriptionAccountRecoveryTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         // Local DB is completely wiped (simulating accidental uninstall + reinstall with same ANDROID_ID)
@@ -577,6 +595,18 @@ class SubscriptionAccountRecoveryTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
@@ -674,6 +704,18 @@ class SubscriptionAccountRecoveryTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
@@ -806,6 +848,18 @@ class SubscriptionAccountRecoveryTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = healingApi, timeProvider = clock)
@@ -928,6 +982,18 @@ class SubscriptionAccountRecoveryTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
@@ -1040,6 +1106,18 @@ class SubscriptionAccountRecoveryTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = telemetryApi, timeProvider = clock)
@@ -1158,6 +1236,18 @@ class SubscriptionAccountRecoveryTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = monthlyTextApi, timeProvider = clock)
@@ -1269,6 +1359,18 @@ class SubscriptionAccountRecoveryTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
@@ -1481,6 +1583,18 @@ class SubscriptionAccountRecoveryTest {
                 lastClientSyncElapsedMins = request.elapsedMinutes ?: -1L
                 return Response.success(SubscriptionApiResponse(valid = true))
             }
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
@@ -1619,6 +1733,18 @@ class SubscriptionAccountRecoveryTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
@@ -1652,6 +1778,744 @@ class SubscriptionAccountRecoveryTest {
         assertEquals("saved-recovery@example.com", capturedMigrationEmail)
         assertFalse(capturedMigrationRecoveryHash.isNullOrBlank())
     }
+
+    @Test
+    fun `verifyStorageIntegrity confirms stored email elapsed and remaining locally and detects remote echo vs omission`() = runTest {
+        val baseNow = clock.wallClock()
+        val oneMonthExpiry = baseNow + 28L * 86_400_000L
+        var remoteMode = "ECHO_MATCH"
+        var storedServerHash: String? = null
+        var capturedVerifyElapsedMinutes: Long? = null
+        var capturedVerifyRemainingMinutes: Long? = null
+        var capturedVerifyEmail: String? = null
+
+        val api = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> = when (remoteMode) {
+                "OMIT_AND_MISMATCH" -> Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        code = "INTEG-1M",
+                        expiresAt = baseNow + 362L * 86_400_000L
+                    )
+                )
+                else -> Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        code = "INTEG-1M",
+                        email = "integrity@example.com",
+                        accountId = "integrity@example.com",
+                        recoverySecretHash = storedServerHash,
+                        activatedAt = baseNow,
+                        expiresAt = oneMonthExpiry,
+                        durationMonths = 1
+                    )
+                )
+            }
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> {
+                storedServerHash = request.recoverySecretHash
+                return Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        code = request.code,
+                        planLabel = "اشتراك شهري",
+                        durationMonths = 1,
+                        maxContacts = 500,
+                        usedContacts = 0,
+                        activatedAt = baseNow,
+                        expiresAt = oneMonthExpiry,
+                        email = request.email,
+                        accountId = request.accountId,
+                        recoverySecretHash = request.recoverySecretHash,
+                        boundUserId = request.userId
+                    )
+                )
+            }
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> {
+                capturedVerifyElapsedMinutes = request.elapsedMinutes
+                capturedVerifyRemainingMinutes = request.remainingMinutes
+                capturedVerifyEmail = request.email
+                return when (remoteMode) {
+                    "OMIT_AND_MISMATCH" -> Response.success(
+                        SubscriptionApiResponse(
+                            valid = true,
+                            isSubscribed = true,
+                            isActive = true,
+                            code = request.code,
+                            expiresAt = baseNow + 362L * 86_400_000L
+                        )
+                    )
+                    else -> Response.success(
+                        SubscriptionApiResponse(
+                            valid = true,
+                            isSubscribed = true,
+                            isActive = true,
+                            code = request.code,
+                            planLabel = "اشتراك شهري",
+                            durationMonths = 1,
+                            maxContacts = 500,
+                            usedContacts = request.usedQuotaCount,
+                            activatedAt = baseNow,
+                            expiresAt = oneMonthExpiry,
+                            email = "integrity@example.com",
+                            accountId = "integrity@example.com",
+                            recoverySecretHash = storedServerHash,
+                            boundUserId = request.userId
+                        )
+                    )
+                }
+            }
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
+        }
+
+        val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
+        val activation = repo.activateSubscriptionCode(context, "INTEG-1M", "integrity@example.com")
+        assertTrue("Expected Success activation, got $activation", activation is ActivationResult.Success)
+
+        // Advance time by 2 hours to produce measurable elapsed + remaining durations
+        clock.advanceBy(2L * 3_600_000L)
+
+        val verifiedReport = repo.verifyStorageIntegrity(context)
+        assertTrue(verifiedReport.localDbHealthy)
+        assertTrue(verifiedReport.remoteConfigured)
+        assertTrue(verifiedReport.remoteReachable)
+        assertTrue(verifiedReport.overallHealthy)
+        assertEquals(120L, capturedVerifyElapsedMinutes)
+        assertTrue((capturedVerifyRemainingMinutes ?: 0L) in 40_000L..40_250L)
+        assertEquals("integrity@example.com", capturedVerifyEmail)
+
+        val verifiedById = verifiedReport.items.associateBy { it.id }
+        assertEquals(StorageCheckState.VERIFIED, verifiedById["local_db"]?.state)
+        assertEquals(StorageCheckState.VERIFIED, verifiedById["account_identity"]?.state)
+        assertTrue(verifiedById["account_identity"]?.localSummary?.contains("integrity@example.com") == true)
+        assertEquals(StorageCheckState.VERIFIED, verifiedById["recovery_hash"]?.state)
+        assertEquals(StorageCheckState.VERIFIED, verifiedById["elapsed_duration"]?.state)
+        assertTrue(verifiedById["elapsed_duration"]?.localSummary?.contains("2 س 0 د") == true)
+        assertEquals(StorageCheckState.VERIFIED, verifiedById["remaining_duration"]?.state)
+        assertTrue(verifiedById["remaining_duration"]?.localSummary?.contains("27 يوم") == true)
+
+        // Case 2: Server omits email/hash and echoes mismatched 362d expiry -> must warn accurately
+        remoteMode = "OMIT_AND_MISMATCH"
+        val warningReport = repo.verifyStorageIntegrity(context)
+        val warningById = warningReport.items.associateBy { it.id }
+        assertEquals(StorageCheckState.WARNING, warningById["account_identity"]?.state)
+        assertEquals(StorageCheckState.WARNING, warningById["recovery_hash"]?.state)
+        assertEquals(StorageCheckState.WARNING, warningById["remaining_duration"]?.state)
+        assertTrue(warningById["remaining_duration"]?.remoteSummary?.contains("تفاوت") == true)
+        assertNotNull(warningReport.serverDiagnosticSummary)
+        assertTrue(warningReport.serverDiagnosticSummary!!.contains("connect:200"))
+        assertTrue(warningReport.serverDiagnosticSummary!!.contains("verify:200"))
+    }
+
+    @Test
+    fun `resilient adapter parses non-object nested fields and verifyStorageIntegrity surfaces verify errors and elapsed_minutes`() = runTest {
+        val moshi = Moshi.Builder()
+            .add(ResilientSubscriptionResponseAdapterFactory())
+            .add(NullSafeStringAdapterFactory())
+            .add(FlexibleIntAdapterFactory())
+            .add(FlexibleBooleanAdapterFactory())
+            .add(FlexibleLongAdapterFactory())
+            .build()
+        val adapter = moshi.adapter(SubscriptionApiResponse::class.java)
+        val rawJson = """
+            {
+              "valid": true,
+              "is_subscribed": true,
+              "user": "USR-RAW-123",
+              "subscription": "monthly",
+              "data": [],
+              "profile": {
+                "email_address": "nested@example.com",
+                "recovery_hash": "abc123hash",
+                "elapsed_minutes": 180,
+                "expires_in_days": 28
+              }
+            }
+        """.trimIndent()
+        val parsed = adapter.fromJson(rawJson)?.unwrapped()
+        assertNotNull(parsed)
+        assertEquals("USR-RAW-123", parsed!!.boundUserId)
+        assertEquals("nested@example.com", parsed.resolvedEmail())
+        assertEquals("abc123hash", parsed.resolvedRecoverySecretHash())
+        assertEquals(180L, parsed.resolvedElapsedMinutes())
+        assertEquals(28L * 86_400_000L, parsed.resolvedRemainingMillis())
+
+        val baseNow = clock.wallClock()
+        val oneMonthExpiry = baseNow + 28L * 86_400_000L
+        var verifyMode = "ELAPSED_MINUTES_ONLY"
+        val api = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(valid = true, isSubscribed = true, isActive = true)
+            )
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(
+                    valid = true,
+                    isSubscribed = true,
+                    isActive = true,
+                    code = request.code,
+                    durationMonths = 1,
+                    activatedAt = baseNow,
+                    expiresAt = oneMonthExpiry,
+                    email = request.email,
+                    accountId = request.accountId,
+                    recoverySecretHash = request.recoverySecretHash,
+                    boundUserId = request.userId
+                )
+            )
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> = when (verifyMode) {
+                "HTTP_500" -> Response.error(
+                    500,
+                    """{"error":"server failure"}""".toResponseBody("application/json".toMediaTypeOrNull())
+                )
+                else -> Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        code = request.code,
+                        elapsedMinutes = 120L,
+                        expiresAt = oneMonthExpiry,
+                        email = "elapsed-only@example.com"
+                    )
+                )
+            }
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
+        }
+
+        val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
+        val act = repo.activateSubscriptionCode(context, "RESIL-1M", "elapsed-only@example.com")
+        assertTrue(act is ActivationResult.Success)
+        clock.advanceBy(2L * 3_600_000L)
+
+        // When server echoes elapsedMinutes=120 without activatedAt -> elapsed_duration is VERIFIED
+        val elapsedReport = repo.verifyStorageIntegrity(context)
+        val elapsedMap = elapsedReport.items.associateBy { it.id }
+        assertEquals(StorageCheckState.VERIFIED, elapsedMap["elapsed_duration"]?.state)
+        assertTrue(elapsedMap["elapsed_duration"]?.remoteSummary?.contains("مؤكد على الخادم") == true)
+
+        // When verify returns HTTP 500 -> error must NOT be silently swallowed
+        verifyMode = "HTTP_500"
+        val errReport = repo.verifyStorageIntegrity(context)
+        val errMap = errReport.items.associateBy { it.id }
+        assertEquals(StorageCheckState.WARNING, errMap["local_db"]?.state)
+        assertTrue(errMap["local_db"]?.remoteSummary?.contains("server failure") == true)
+        assertTrue(errReport.serverDiagnosticSummary?.contains("verify:500") == true)
+    }
+
+    @Test
+    fun `admin-updated email on server is pulled and saved into local DB during integrity check and session sync`() = runTest {
+        val baseNow = maxOf(System.currentTimeMillis(), 1_798_000_000_000L)
+        val clock = FakeTimeProvider(initialWallClock = baseNow)
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_admin_pull")
+        val snapshot = UserIdentityManager.getCachedSnapshot(context, baseNow)
+
+        // Seed an active subscription locally WITHOUT an email (pending / empty account)
+        db.settingDao().insertSetting(SettingEntity("active_subscription_code", "ADMIN-PULL-1M"))
+        db.subscriptionCodeDao().upsertCode(
+            SubscriptionCodeEntity(
+                code = "ADMIN-PULL-1M",
+                label = "اشتراك شهري",
+                durationMinutes = 43_200L,
+                isSubscribed = true,
+                isActive = true,
+                boundUserId = snapshot.userId,
+                boundAndroidId = snapshot.androidId,
+                activatedAt = baseNow,
+                expiresAt = baseNow + 28L * 86_400_000L,
+                boundAccountId = snapshot.userId
+            )
+        )
+        UserIdentityManager.upsertIdentityProfileOnly(db, snapshot, activeCode = "ADMIN-PULL-1M")
+        val initialProf = db.userDeviceProfileDao().findByCurrentOrOriginalUserId(snapshot.userId)!!
+        assertEquals(SubscriptionConstants.ACCOUNT_TYPE_PENDING, initialProf.accountType)
+
+        var serverEmail = "admin-set@example.com"
+        val api = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(
+                    valid = true,
+                    isSubscribed = true,
+                    isActive = true,
+                    code = "ADMIN-PULL-1M",
+                    email = serverEmail,
+                    activatedAt = baseNow,
+                    expiresAt = baseNow + 28L * 86_400_000L,
+                    durationMonths = 1
+                )
+            )
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(
+                    valid = true,
+                    isSubscribed = true,
+                    isActive = true,
+                    code = request.code,
+                    email = serverEmail,
+                    recoverySecretHash = "srvhash999",
+                    activatedAt = baseNow,
+                    expiresAt = baseNow + 28L * 86_400_000L,
+                    durationMonths = 1
+                )
+            )
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
+        }
+
+        val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
+
+        // 1. Storage integrity check when local was pending/empty -> MUST pull "admin-set@example.com" from server & persist locally
+        val report = repo.verifyStorageIntegrity(context)
+        val acctItem = report.items.first { it.id == "account_identity" }
+        assertEquals(StorageCheckState.VERIFIED, acctItem.state)
+        assertTrue(acctItem.localSummary.contains("admin-set@example.com"))
+        val syncedProf = db.userDeviceProfileDao().findByCurrentOrOriginalUserId(snapshot.userId)!!
+        assertEquals("admin-set@example.com", syncedProf.accountId)
+        assertEquals(SubscriptionConstants.ACCOUNT_TYPE_EMAIL, syncedProf.accountType)
+        assertEquals("srvhash999", syncedProf.recoverySecretHash)
+
+        // 2. Admin later changes email in control panel -> automatic verifyCurrentSession MUST update local without mismatch error
+        serverEmail = "admin-updated-2@example.com"
+        val session = repo.verifyCurrentSession(context)
+        assertTrue("Expected allowed session after admin email update, got: ${session.errorMessage}", session.isAllowed)
+        assertEquals("admin-updated-2@example.com", session.activeInfo?.accountId)
+        val updatedProf = db.userDeviceProfileDao().findByCurrentOrOriginalUserId(snapshot.userId)!!
+        assertEquals("admin-updated-2@example.com", updatedProf.accountId)
+        assertEquals("admin-updated-2@example.com", db.subscriptionCodeDao().getCode("ADMIN-PULL-1M")?.boundAccountId)
+    }
+
+    @Test
+    fun `encrypted recovery secret stays hashed locally in AES vault and is sent to all endpoints while non-echo 200 is diagnosed`() = runTest {
+        val baseNow = maxOf(System.currentTimeMillis(), 1_798_000_000_000L)
+        val clock = FakeTimeProvider(initialWallClock = baseNow)
+        val oneMonthExpiry = baseNow + 28L * 86_400_000L
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_vault_encrypt")
+
+        var capturedActivateHash: String? = null
+        var capturedConnectHash: String? = null
+        var capturedVerifyHash: String? = null
+        var capturedUsageHash: String? = null
+        var capturedClientSyncHash: String? = null
+
+        val api = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> {
+                capturedConnectHash = request.recoverySecretHash
+                return Response.success(SubscriptionApiResponse(valid = true, isSubscribed = true, isActive = true))
+            }
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> {
+                capturedActivateHash = request.recoverySecretHash
+                return Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        code = request.code,
+                        planLabel = "اشتراك شهري",
+                        durationMonths = 1,
+                        maxContacts = 500,
+                        activatedAt = baseNow,
+                        expiresAt = oneMonthExpiry,
+                        email = request.email,
+                        accountId = request.accountId,
+                        boundUserId = request.userId
+                    )
+                )
+            }
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> {
+                capturedVerifyHash = request.recoverySecretHash
+                // Intentionally omit elapsed_minutes, remaining_minutes, recovery_secret_hash in 200 OK response
+                return Response.success(
+                    SubscriptionApiResponse(
+                        valid = true,
+                        isSubscribed = true,
+                        isActive = true,
+                        code = request.code
+                    )
+                )
+            }
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> {
+                capturedUsageHash = request.recoverySecretHash
+                return Response.success(SubscriptionApiResponse(valid = true))
+            }
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> {
+                capturedClientSyncHash = request.recoverySecretHash
+                return Response.success(SubscriptionApiResponse(valid = true))
+            }
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
+        }
+
+        val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
+        val activation = repo.activateSubscriptionCode(context, "VAULT-1M", "vault@example.com") as ActivationResult.Success
+        val plainSecret = activation.generatedRecoverySecret!!
+        val expectedHash = SubscriptionConstants.hashRecoverySecret(plainSecret)
+
+        assertTrue(SubscriptionConstants.isPlaintextRecoverySecret(plainSecret))
+        assertTrue(SubscriptionConstants.isSha256HexHash(expectedHash))
+        assertEquals(expectedHash, capturedActivateHash)
+        assertEquals(expectedHash, capturedConnectHash)
+
+        // Plaintext secret MUST NEVER appear in SharedPreferences vault, Room profile/code, or audit logs
+        val vaultPrefs = context.getSharedPreferences("secure_recovery_vault", Context.MODE_PRIVATE).all.values.joinToString("\n")
+        assertFalse("Plaintext secret leaked to SharedPreferences", vaultPrefs.contains(plainSecret, ignoreCase = true))
+        assertFalse("Raw unencrypted hash stored in SharedPreferences", vaultPrefs.contains(expectedHash, ignoreCase = true))
+        val logsText = db.subscriptionAuditLogDao().getRecentLogsSync().joinToString("\n") { "${it.message} ${it.metadataJson}" }
+        assertFalse("Plaintext secret leaked to audit logs", logsText.contains(plainSecret, ignoreCase = true))
+
+        val loadedFromVault = gamalsolutions.gamalprojects.autosavecontactscrm.managers.SecureRecoveryStore.loadRecoveryHash(
+            context = context,
+            userId = activation.snapshot.userId,
+            accountId = "vault@example.com"
+        )
+        assertEquals(expectedHash, loadedFromVault)
+
+        // Even if Room loses recoverySecretHash or receives plaintext RCV-..., sanitization + vault restore keep it hashed
+        val profBefore = db.userDeviceProfileDao().findByCurrentOrOriginalUserId(activation.snapshot.userId)!!
+        db.userDeviceProfileDao().updateAccountIdentity(
+            userId = profBefore.userId,
+            accountId = "vault@example.com",
+            accountType = SubscriptionConstants.ACCOUNT_TYPE_EMAIL,
+            recoverySecretHash = ""
+        )
+        db.subscriptionCodeDao().upsertCode(db.subscriptionCodeDao().getCode("VAULT-1M")!!.copy(recoverySecretHash = null))
+        assertEquals(expectedHash, SubscriptionConstants.sanitizeRecoverySecretHash(plainSecret))
+
+        clock.advanceBy(90L * 60_000L)
+        db.contactDao().insertContact(
+            gamalsolutions.gamalprojects.autosavecontactscrm.database.Contact(
+                phone = "967771234567",
+                originalPhone = "967771234567",
+                name = "عميل تجربة",
+                source = "واتساب",
+                timestamp = clock.wallClock()
+            )
+        )
+        repo.recordContactSaved(context)
+        repo.syncAllClientsToDatabase(context)
+
+        assertEquals(expectedHash, capturedUsageHash)
+        assertEquals(expectedHash, capturedClientSyncHash)
+
+        val integrity = repo.verifyStorageIntegrity(context)
+        assertEquals(expectedHash, capturedVerifyHash)
+        val byId = integrity.items.associateBy { it.id }
+        assertTrue(byId["recovery_hash"]?.localSummary?.contains("AES-256-GCM") == true)
+        assertTrue(byId["recovery_hash"]?.remoteSummary?.contains("إرسال النسخة المشفّرة") == true)
+        assertTrue(byId["elapsed_duration"]?.remoteSummary?.contains("تم إرسال (90 د)") == true)
+        assertTrue(byId["remaining_duration"]?.remoteSummary?.contains("تم إرسال") == true)
+        assertTrue(integrity.serverDiagnosticSummary?.contains("elapsed=90 د") == true)
+        assertTrue(integrity.serverDiagnosticSummary?.contains("recovery_hash=مشفّر") == true)
+        assertTrue(integrity.serverDiagnosticSummary?.contains("usage:200") == true)
+    }
+
+    @Test
+    fun `verifyStorageIntegrity probes usage endpoint when connect and verify omit durations and parses nested timing aliases`() = runTest {
+        val baseNow = maxOf(System.currentTimeMillis(), 1_798_000_000_000L)
+        val clock = FakeTimeProvider(initialWallClock = baseNow)
+        val oneMonthExpiry = baseNow + 28L * 86_400_000L
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ANDROID_ID, "hw_usage_probe")
+
+        val moshi = Moshi.Builder()
+            .add(ResilientSubscriptionResponseAdapterFactory())
+            .add(NullSafeStringAdapterFactory())
+            .add(FlexibleIntAdapterFactory())
+            .add(FlexibleBooleanAdapterFactory())
+            .add(FlexibleLongAdapterFactory())
+            .build()
+        val adapter = moshi.adapter(SubscriptionApiResponse::class.java)
+
+        val nestedTimingJson = """
+            {
+              "valid": true,
+              "is_subscribed": true,
+              "is_active": true,
+              "timing": {
+                "consumed_seconds": 7200,
+                "remaining_hours": 670
+              },
+              "stats": {
+                "expire_at": $oneMonthExpiry
+              }
+            }
+        """.trimIndent()
+        val parsedTiming = adapter.fromJson(nestedTimingJson)?.unwrapped()
+        assertNotNull(parsedTiming)
+        assertEquals(120L, parsedTiming!!.resolvedElapsedMinutes())
+        assertEquals(oneMonthExpiry, parsedTiming.resolvedExpiresAt())
+
+        var usageCalledInIntegrity = 0
+        var capturedUsageElapsed: Long? = null
+        var capturedUsageRemaining: Long? = null
+
+        val api = object : SubscriptionApiService {
+            override suspend fun connectAndSyncUser(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionConnectRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(valid = true, isSubscribed = true, isActive = true)
+            )
+
+            override suspend fun activateCode(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionActivateRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                SubscriptionApiResponse(
+                    valid = true,
+                    isSubscribed = true,
+                    isActive = true,
+                    code = request.code,
+                    planLabel = "اشتراك شهري",
+                    durationMonths = 1,
+                    activatedAt = baseNow,
+                    expiresAt = oneMonthExpiry,
+                    email = request.email,
+                    accountId = request.accountId,
+                    recoverySecretHash = request.recoverySecretHash,
+                    boundUserId = request.userId
+                )
+            )
+
+            override suspend fun verifySession(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionVerifyRequest
+            ): Response<SubscriptionApiResponse> = Response.success(
+                // Simulate backend /verify 200 OK omitting elapsed & remaining fields
+                SubscriptionApiResponse(
+                    valid = true,
+                    isSubscribed = true,
+                    isActive = true,
+                    code = request.code
+                )
+            )
+
+            override suspend fun reportUsage(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionUsageRequest
+            ): Response<SubscriptionApiResponse> {
+                usageCalledInIntegrity++
+                capturedUsageElapsed = request.elapsedMinutes
+                capturedUsageRemaining = request.remainingMinutes
+                return Response.success(parsedTiming)
+            }
+
+            override suspend fun submitReviewRequest(
+                authorization: String?,
+                apiKey: String?,
+                request: SubscriptionReviewRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun syncClients(
+                authorization: String?,
+                apiKey: String?,
+                request: ClientSyncBatchRequest
+            ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
+        }
+
+        val repo = SubscriptionRepository(db, apiServiceOverride = api, timeProvider = clock)
+        val act = repo.activateSubscriptionCode(context, "USAGE-PROBE-1M", "probe@example.com")
+        assertTrue(act is ActivationResult.Success)
+
+        clock.advanceBy(2L * 3_600_000L) // +120 minutes elapsed
+        val report = repo.verifyStorageIntegrity(context)
+
+        assertEquals(1, usageCalledInIntegrity)
+        assertEquals(120L, capturedUsageElapsed)
+        assertTrue((capturedUsageRemaining ?: 0L) > 39_000L)
+        val map = report.items.associateBy { it.id }
+        assertEquals(StorageCheckState.VERIFIED, map["elapsed_duration"]?.state)
+        assertEquals(StorageCheckState.VERIFIED, map["remaining_duration"]?.state)
+        assertTrue(report.serverDiagnosticSummary?.contains("usage:200") == true)
+    }
+
+
 
 
     private fun stubApi(code: String, expiresAt: Long): SubscriptionApiService = object : SubscriptionApiService {
@@ -1724,5 +2588,17 @@ class SubscriptionAccountRecoveryTest {
             apiKey: String?,
             request: ClientSyncBatchRequest
         ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+        override suspend fun recoverIdentity(
+            authorization: String?,
+            apiKey: String?,
+            request: RecoverIdentityRequest
+        ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+        override suspend fun confirmRecoverIdentity(
+            authorization: String?,
+            apiKey: String?,
+            request: ConfirmRecoverIdentityRequest
+        ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
     }
 }

@@ -5,6 +5,9 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.AppDatabase
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.AppPreferences
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ContactsManager
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ExistingContactsNamingMode
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.PhoneNumberUtils
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.WhatsAppMonitoringConfig
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ContactsRepository
@@ -41,6 +44,25 @@ class NotificationListenerServiceImpl : NotificationListenerService() {
         processNotificationContent(packageName, title, text)
     }
 
+    private fun resolveTargetPhoneNumber(title: String): String? {
+        val unsavedPhone = extractPhoneNumber(title)
+        if (unsavedPhone != null) {
+            return unsavedPhone
+        }
+
+        val mode = AppPreferences.getExistingContactsNamingMode(applicationContext)
+        if (mode != ExistingContactsNamingMode.RENAME_MISMATCHED) {
+            return null
+        }
+
+        val prefix = AppPreferences.getContactNamePrefix(applicationContext)
+        if (AppPreferences.matchesAppNamingFormat(title, prefix)) {
+            return null
+        }
+
+        return ContactsManager.findUniquePhoneByDisplayName(applicationContext, title)
+    }
+
     internal suspend fun processNotificationContentSync(
         packageName: String?,
         title: String,
@@ -57,7 +79,7 @@ class NotificationListenerServiceImpl : NotificationListenerService() {
 
         Log.i("NotificationListener", "$sourceLabel Notification Posted: Title: $title, Text: $text")
 
-        val potentialPhone = extractPhoneNumber(title)
+        val potentialPhone = resolveTargetPhoneNumber(title)
         if (potentialPhone == null) {
             Log.d("NotificationListener", "$sourceLabel Notification Title contains letters or short, ignoring (probably saved contact): $title")
             return false
@@ -95,7 +117,7 @@ class NotificationListenerServiceImpl : NotificationListenerService() {
 
         Log.i("NotificationListener", "$sourceLabel Notification Posted: Title: $title, Text: $text")
 
-        val potentialPhone = extractPhoneNumber(title)
+        val potentialPhone = resolveTargetPhoneNumber(title)
         if (potentialPhone != null) {
             val normalized = PhoneNumberUtils.normalize(potentialPhone)
             val now = System.currentTimeMillis()

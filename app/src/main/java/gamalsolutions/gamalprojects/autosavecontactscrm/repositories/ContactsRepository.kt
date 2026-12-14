@@ -5,6 +5,8 @@ import android.util.Log
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.*
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.AppPreferences
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ContactsManager
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ExistingContactsNamingMode
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.NativeContactsGateway
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.PhoneNumberUtils
 import gamalsolutions.gamalprojects.autosavecontactscrm.notifications.NotificationHelper
 import kotlinx.coroutines.Dispatchers
@@ -13,7 +15,23 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-class ContactsRepository(private val db: AppDatabase) {
+enum class RenameMismatchedStatus {
+    SUCCESS,
+    MISSING_PERMISSIONS,
+    QUOTA_REACHED
+}
+
+data class RenameMismatchedResult(
+    val status: RenameMismatchedStatus,
+    val renamedCount: Int = 0,
+    val skippedMatchingCount: Int = 0,
+    val failedCount: Int = 0
+)
+
+class ContactsRepository(
+    private val db: AppDatabase,
+    private val nativeContacts: NativeContactsGateway = ContactsManager
+) {
 
     companion object {
         // Process-wide lock prevents concurrent CallReceiver / SmsReceiver / NotificationListener / AccessibilityService
@@ -33,9 +51,24 @@ class ContactsRepository(private val db: AppDatabase) {
     val contactsCount: Flow<Int> = contactDao.getContactsCount()
     val latestContact: Flow<Contact?> = contactDao.getLatestContact()
 
+    private suspend fun resolvePrefix(context: Context): String {
+        return settingDao.getSetting("contact_name_prefix")?.value?.trim()?.takeIf { it.isNotBlank() }
+            ?: AppPreferences.getContactNamePrefix(context)
+    }
+
+    private suspend fun resolveExistingNamingMode(context: Context): ExistingContactsNamingMode {
+        val roomVal = settingDao.getSetting("existing_contacts_naming_mode")?.value
+        return if (roomVal != null) {
+            ExistingContactsNamingMode.fromKey(roomVal)
+        } else {
+            AppPreferences.getExistingContactsNamingMode(context)
+        }
+    }
+
     /**
      * Engine's unified point of processing for any newly captured number.
-     * Strictly guarantees each phone number is saved and logged ONCE only.
+     * Guarantees each phone number is saved and logged ONCE only, and optionally renames
+     * existing native/WhatsApp contacts whose display name violates the configured app format.
      */
     suspend fun processNewConnection(
         context: Context,
@@ -54,19 +87,155 @@ class ContactsRepository(private val db: AppDatabase) {
         }
 
         saveMutex.withLock {
-            // 1. Check Device Native Contacts: Ignore completely if exists there, do not log, do not save.
-            if (ContactsManager.isNumberInNativeContacts(context, rawNumber)) {
-                Log.d("ContactsRepository", "Number $rawNumber already exists in native contacts. Ignoring entirely.")
-                return@withLock false
-            }
-
-            // 2. Check Internal CRM database (exact normalized match + defensive equivalence scan)
+            val prefix = resolvePrefix(context)
+            val nativeMatches = nativeContacts.findNativeContactsByNumber(context, rawNumber)
             val existingContact = contactDao.getContactByPhone(normalized)
                 ?: contactDao.getAllContactsSync().firstOrNull {
                     PhoneNumberUtils.areNumbersEqual(it.phone, rawNumber) ||
                         PhoneNumberUtils.areNumbersEqual(it.originalPhone, rawNumber)
                 }
 
+            // 1. Handle numbers already present in Device Native / WhatsApp Contacts
+            if (nativeMatches.isNotEmpty()) {
+                val namingMode = resolveExistingNamingMode(context)
+                if (namingMode == ExistingContactsNamingMode.NEW_ONLY) {
+                    Log.d("ContactsRepository", "Number $rawNumber already exists in native contacts and mode=NEW_ONLY. Ignoring.")
+                    return@withLock false
+                }
+
+                val mismatchedEntries = nativeMatches.filter {
+                    !AppPreferences.matchesAppNamingFormat(it.displayName, prefix)
+                }
+                if (mismatchedEntries.isEmpty()) {
+                    Log.d("ContactsRepository", "Number $rawNumber already matches configured prefix '$prefix'. Skipping rename.")
+                    return@withLock false
+                }
+
+                if (existingContact != null) {
+                    val targetName = if (AppPreferences.matchesAppNamingFormat(existingContact.name, prefix)) {
+                        existingContact.name
+                    } else {
+                        val nextId = getNextCustomerId()
+                        incrementCustomerId(nextId)
+                        AppPreferences.formatContactName(prefix, nextId)
+                    }
+
+                    var anyRenamed = false
+                    for (entry in mismatchedEntries) {
+                        if (nativeContacts.renameNativeContact(context, entry.rawContactId, targetName)) {
+                            anyRenamed = true
+                        }
+                    }
+
+                    if (!anyRenamed && targetName == existingContact.name) {
+                        return@withLock false
+                    }
+
+                    val updatedContact = existingContact.copy(
+                        name = targetName,
+                        isSyncedToPhone = existingContact.isSyncedToPhone || anyRenamed
+                    )
+                    contactDao.updateContact(updatedContact)
+
+                    val previousNames = mismatchedEntries.joinToString("، ") { it.displayName.ifBlank { "بدون اسم" } }
+                    logEntryDao.insertLog(
+                        LogEntry(
+                            phone = rawNumber,
+                            source = source,
+                            status = if (anyRenamed) "إعادة تسمية جهة محفوظة" else "خطأ في إعادة التسمية",
+                            details = "تمت إعادة تسمية جهة الاتصال المخالفة من ($previousNames) إلى $targetName وفقاً لإعدادات التطبيق"
+                        )
+                    )
+                    subscriptionRepo.syncSingleClientToDatabase(context, updatedContact, isDeleted = false)
+                    return@withLock anyRenamed
+                }
+
+                // Already saved in phonebook before, not yet in CRM
+                if (!subscriptionRepo.canSaveNewContact()) {
+                    val alreadyLoggedLimitForNumber = logEntryDao.getAllLogsSync().any { entry ->
+                        entry.status == "تجاوز حد الاشتراك" &&
+                            PhoneNumberUtils.areNumbersEqual(entry.phone, rawNumber)
+                    }
+                    if (!alreadyLoggedLimitForNumber) {
+                        logEntryDao.insertLog(
+                            LogEntry(
+                                phone = rawNumber,
+                                source = source,
+                                status = "تجاوز حد الاشتراك",
+                                details = "تم إيقاف إعادة التسمية والحفظ التلقائي للرقم $rawNumber بسبب انتهاء الاشتراك أو الوصول للحد الأقصى للباقة."
+                            )
+                        )
+                    }
+                    return@withLock false
+                }
+
+                val nextId = getNextCustomerId()
+                val clientName = AppPreferences.formatContactName(prefix, nextId)
+                var anyRenamed = false
+                for (entry in mismatchedEntries) {
+                    if (nativeContacts.renameNativeContact(context, entry.rawContactId, clientName)) {
+                        anyRenamed = true
+                    }
+                }
+                if (!anyRenamed) {
+                    return@withLock false
+                }
+
+                val candidateContact = Contact(
+                    name = clientName,
+                    phone = normalized,
+                    originalPhone = rawNumber,
+                    source = source,
+                    isSyncedToPhone = true
+                )
+                val insertedRowId = contactDao.insertContactIfAbsent(candidateContact)
+                if (insertedRowId <= 0L) {
+                    return@withLock false
+                }
+                incrementCustomerId(nextId)
+
+                val finalContact = candidateContact.copy(id = insertedRowId.toInt())
+                val previousNames = mismatchedEntries.joinToString("، ") { it.displayName.ifBlank { "بدون اسم" } }
+
+                val alreadyLoggedEvent = phoneEventDao.getAllEventsSync().any { event ->
+                    PhoneNumberUtils.areNumbersEqual(event.phone, rawNumber)
+                }
+                if (!alreadyLoggedEvent) {
+                    phoneEventDao.insertEvent(
+                        PhoneEvent(
+                            phone = rawNumber,
+                            type = source,
+                            content = contentSnippet.ifEmpty { "إعادة تسمية جهة اتصال عبر $source" }
+                        )
+                    )
+                }
+
+                logEntryDao.insertLog(
+                    LogEntry(
+                        phone = rawNumber,
+                        source = source,
+                        status = "إعادة تسمية جهة محفوظة",
+                        details = "تمت إعادة تسمية الرقم المحفوظ مسبقاً $rawNumber من ($previousNames) إلى $clientName وفق صيغة التطبيق"
+                    )
+                )
+
+                val isEnglish = AppPreferences.getLanguageCode(context) == AppPreferences.LANG_EN
+                NotificationHelper.showNotification(
+                    context,
+                    if (isEnglish) "Saved Contact Renamed" else "تمت إعادة تسمية جهة محفوظة",
+                    if (isEnglish) {
+                        "Renamed existing contact $rawNumber to '$clientName'"
+                    } else {
+                        "تمت إعادة تسمية جهة الاتصال ($previousNames) إلى '$clientName'"
+                    }
+                )
+
+                subscriptionRepo.recordContactSaved(context)
+                subscriptionRepo.syncSingleClientToDatabase(context, finalContact, isDeleted = false)
+                return@withLock true
+            }
+
+            // 2. Number is NOT in native contacts: check Internal CRM database
             if (existingContact != null) {
                 // Already saved in CRM records! Never duplicate in contacts_table, native contacts, logs_table, or quota.
                 Log.d("ContactsRepository", "Number $normalized already exists in CRM (${existingContact.name}). Skipping duplicate save/log.")
@@ -94,8 +263,6 @@ class ContactsRepository(private val db: AppDatabase) {
 
             // 4. First-time save only: insert atomically using IGNORE conflict strategy
             val nextId = getNextCustomerId()
-            val prefix = settingDao.getSetting("contact_name_prefix")?.value?.trim()?.takeIf { it.isNotBlank() }
-                ?: AppPreferences.getContactNamePrefix(context)
             val clientName = AppPreferences.formatContactName(prefix, nextId)
 
             val candidateContact = Contact(
@@ -118,9 +285,9 @@ class ContactsRepository(private val db: AppDatabase) {
             val googleSyncEnabled = settingDao.getSetting("google_sync_enabled")?.value == "1"
             val gmailAccount = settingDao.getSetting("gmail_account")?.value ?: ""
             val isSynced = if (googleSyncEnabled && gmailAccount.isNotBlank()) {
-                ContactsManager.saveToGoogleContacts(context, clientName, rawNumber, gmailAccount)
+                nativeContacts.saveToGoogleContacts(context, clientName, rawNumber, gmailAccount)
             } else {
-                ContactsManager.saveToNativeContacts(context, clientName, rawNumber)
+                nativeContacts.saveToNativeContacts(context, clientName, rawNumber)
             }
 
             val finalContact = candidateContact.copy(
@@ -179,6 +346,143 @@ class ContactsRepository(private val db: AppDatabase) {
     }
 
     /**
+     * Scans all saved native/WhatsApp phone contacts and renames any whose display name
+     * does not match the configured app naming format ("<prefix> <number>").
+     */
+    suspend fun renameMismatchedSavedContacts(context: Context): RenameMismatchedResult = withContext(Dispatchers.IO) {
+        if (!nativeContacts.hasContactsPermissions(context)) {
+            return@withContext RenameMismatchedResult(status = RenameMismatchedStatus.MISSING_PERMISSIONS)
+        }
+
+        saveMutex.withLock {
+            val prefix = resolvePrefix(context)
+            val allNative = nativeContacts.getAllNativePhoneContacts(context)
+            val grouped = allNative.mapNotNull { entry ->
+                val norm = PhoneNumberUtils.normalize(entry.phoneNumber)
+                if (norm.length < 7) null else norm to entry
+            }.groupBy(keySelector = { it.first }, valueTransform = { it.second })
+
+            var renamedCount = 0
+            var skippedMatchingCount = 0
+            var failedCount = 0
+            var quotaReached = false
+
+            for ((normalized, entries) in grouped) {
+                val mismatched = entries.filter {
+                    !AppPreferences.matchesAppNamingFormat(it.displayName, prefix)
+                }
+                if (mismatched.isEmpty()) {
+                    skippedMatchingCount++
+                    continue
+                }
+
+                val rawNumber = entries.first().phoneNumber
+                val existingCrm = contactDao.getContactByPhone(normalized)
+                    ?: contactDao.getAllContactsSync().firstOrNull {
+                        PhoneNumberUtils.areNumbersEqual(it.phone, rawNumber) ||
+                            PhoneNumberUtils.areNumbersEqual(it.originalPhone, rawNumber)
+                    }
+
+                if (existingCrm != null) {
+                    val allocatedId = if (AppPreferences.matchesAppNamingFormat(existingCrm.name, prefix)) {
+                        null
+                    } else {
+                        getNextCustomerId()
+                    }
+                    val targetName = if (allocatedId != null) {
+                        AppPreferences.formatContactName(prefix, allocatedId)
+                    } else {
+                        existingCrm.name
+                    }
+
+                    var anyRenamed = false
+                    for (entry in mismatched) {
+                        if (nativeContacts.renameNativeContact(context, entry.rawContactId, targetName)) {
+                            anyRenamed = true
+                        }
+                    }
+
+                    if (anyRenamed) {
+                        if (allocatedId != null) {
+                            incrementCustomerId(allocatedId)
+                        }
+                        val updatedContact = existingCrm.copy(
+                            name = targetName,
+                            isSyncedToPhone = true
+                        )
+                        contactDao.updateContact(updatedContact)
+                        val previousNames = mismatched.joinToString("، ") { it.displayName.ifBlank { "بدون اسم" } }
+                        logEntryDao.insertLog(
+                            LogEntry(
+                                phone = rawNumber,
+                                source = "إعادة تسمية شاملة",
+                                status = "إعادة تسمية جهة محفوظة",
+                                details = "تمت إعادة تسمية جهة الاتصال المخالفة ($previousNames) إلى $targetName"
+                            )
+                        )
+                        subscriptionRepo.syncSingleClientToDatabase(context, updatedContact, isDeleted = false)
+                        renamedCount++
+                    } else {
+                        failedCount++
+                    }
+                } else {
+                    if (!subscriptionRepo.canSaveNewContact()) {
+                        quotaReached = true
+                        break
+                    }
+
+                    val nextId = getNextCustomerId()
+                    val clientName = AppPreferences.formatContactName(prefix, nextId)
+                    var anyRenamed = false
+                    for (entry in mismatched) {
+                        if (nativeContacts.renameNativeContact(context, entry.rawContactId, clientName)) {
+                            anyRenamed = true
+                        }
+                    }
+
+                    if (anyRenamed) {
+                        val newContact = Contact(
+                            name = clientName,
+                            phone = normalized,
+                            originalPhone = rawNumber,
+                            source = "دليل الهاتف",
+                            isSyncedToPhone = true
+                        )
+                        val rowId = contactDao.insertContactIfAbsent(newContact)
+                        if (rowId > 0L) {
+                            incrementCustomerId(nextId)
+                            val savedContact = newContact.copy(id = rowId.toInt())
+                            val previousNames = mismatched.joinToString("، ") { it.displayName.ifBlank { "بدون اسم" } }
+                            logEntryDao.insertLog(
+                                LogEntry(
+                                    phone = rawNumber,
+                                    source = "إعادة تسمية شاملة",
+                                    status = "إعادة تسمية جهة محفوظة",
+                                    details = "تمت إعادة تسمية جهة محفوظة من ($previousNames) إلى $clientName وفقاً لإعدادات التطبيق"
+                                )
+                            )
+                            subscriptionRepo.recordContactSaved(context)
+                            subscriptionRepo.syncSingleClientToDatabase(context, savedContact, isDeleted = false)
+                            renamedCount++
+                        } else {
+                            failedCount++
+                        }
+                    } else {
+                        failedCount++
+                    }
+                }
+            }
+
+            RenameMismatchedResult(
+                status = if (quotaReached) RenameMismatchedStatus.QUOTA_REACHED else RenameMismatchedStatus.SUCCESS,
+                renamedCount = renamedCount,
+                skippedMatchingCount = skippedMatchingCount,
+                failedCount = failedCount
+            )
+        }
+    }
+
+    /**
      * Gets next ID from settings to prevent reuse upon deletion.
      */
     private suspend fun getNextCustomerId(): Int {
@@ -197,10 +501,13 @@ class ContactsRepository(private val db: AppDatabase) {
         val updated = contact.copy(name = newName)
         contactDao.updateContact(updated)
 
-        // Attempt updating native contact as well if synced before
-        if (contact.isSyncedToPhone) {
-            // Updating names inside Contacts contract is complex. If it fails, we flag isSyncedToPhone.
-            ContactsManager.saveToNativeContacts(context, newName, contact.originalPhone)
+        val nativeMatches = nativeContacts.findNativeContactsByNumber(context, contact.originalPhone)
+        if (nativeMatches.isNotEmpty()) {
+            for (entry in nativeMatches) {
+                nativeContacts.renameNativeContact(context, entry.rawContactId, newName)
+            }
+        } else if (contact.isSyncedToPhone) {
+            nativeContacts.saveToNativeContacts(context, newName, contact.originalPhone)
         }
 
         logEntryDao.insertLog(

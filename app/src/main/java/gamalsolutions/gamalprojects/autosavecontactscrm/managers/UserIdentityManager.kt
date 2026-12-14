@@ -41,6 +41,7 @@ object UserIdentityManager {
 
     private const val PREFS_NAME = "subscription_identity_prefs"
     private const val KEY_INSTALL_UUID = "install_uuid"
+    private const val KEY_RECOVERED_USER_ID = "recovered_user_id"
     private const val KEY_LAST_PUBLIC_IP = "last_public_ip"
     private const val KEY_LAST_LOCATION = "last_location"
     private const val KEY_LAST_PUBLIC_IP_FETCH_AT = "last_public_ip_fetch_at"
@@ -132,6 +133,38 @@ object UserIdentityManager {
         return "USR-$hex"
     }
 
+    /**
+     * Saves recovered old_user_id locally after post-format identity recovery.
+     * Stored in SharedPreferences alongside install_uuid without altering hardware fallback derivation.
+     */
+    fun saveUserIdentity(context: Context, userId: String) {
+        val normalized = userId.trim()
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (normalized.isNotBlank()) {
+            prefs.edit().putString(KEY_RECOVERED_USER_ID, normalized).apply()
+        } else {
+            prefs.edit().remove(KEY_RECOVERED_USER_ID).apply()
+        }
+    }
+
+    /**
+     * Returns the locally persisted recovered user_id if present, otherwise falls back
+     * to getStableUserId(context).
+     */
+    fun getActiveUserId(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val recovered = prefs.getString(KEY_RECOVERED_USER_ID, null)?.trim()
+        return if (!recovered.isNullOrBlank()) recovered else getStableUserId(context)
+    }
+
+    /**
+     * Clears any saved recovered user_id and resets active identity back to hardware-derived fallback.
+     */
+    fun clearRecoveredUserId(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().remove(KEY_RECOVERED_USER_ID).apply()
+    }
+
     fun getDeviceModel(): String {
         val manufacturer = Build.MANUFACTURER.orEmpty().trim()
         val model = Build.MODEL.orEmpty().trim()
@@ -198,7 +231,7 @@ object UserIdentityManager {
         val cachedIp = prefs.getString(KEY_LAST_PUBLIC_IP, null)?.takeIf { it.isNotBlank() } ?: localIp
         val cachedLoc = prefs.getString(KEY_LAST_LOCATION, null).orEmpty()
         return UserNetworkSnapshot(
-            userId = getStableUserId(context),
+            userId = getActiveUserId(context),
             androidId = getAndroidId(context),
             installUuid = getOrCreateInstallUuid(context),
             publicIp = cachedIp,
@@ -369,7 +402,7 @@ object UserIdentityManager {
         forceRefresh: Boolean = false,
         nowMillis: Long = System.currentTimeMillis()
     ): UserNetworkSnapshot = withContext(Dispatchers.IO) {
-        val userId = getStableUserId(context)
+        val userId = getActiveUserId(context)
         val androidId = getAndroidId(context)
         val installUuid = getOrCreateInstallUuid(context)
         val localIp = getLocalIpAddress()

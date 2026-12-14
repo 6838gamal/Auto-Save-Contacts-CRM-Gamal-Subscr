@@ -9,6 +9,7 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.database.SubscriptionAud
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.SubscriptionCodeEntity
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.UserDeviceProfileEntity
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ClockTamperingGuard
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SecureRecoveryStore
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SystemTimeProvider
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.TimeProvider
@@ -16,6 +17,7 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserIdentityMan
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserNetworkSnapshot
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.ClientSyncBatchRequest
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.ClientSyncItem
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.FlexibleLongAdapterFactory
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionActivateRequest
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionApiResponse
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionApiService
@@ -195,6 +197,32 @@ sealed class CodeBindingDecision {
     data class Rejected(val reason: String, val auditStatus: String) : CodeBindingDecision()
 }
 
+enum class StorageCheckState {
+    VERIFIED,
+    WARNING,
+    FAILED,
+    UNAVAILABLE
+}
+
+data class StorageIntegrityItem(
+    val id: String,
+    val title: String,
+    val localSummary: String,
+    val remoteSummary: String,
+    val state: StorageCheckState
+)
+
+data class StorageIntegrityReport(
+    val checkedAtMillis: Long,
+    val localDbHealthy: Boolean,
+    val localDbIntegrityMessage: String,
+    val remoteConfigured: Boolean,
+    val remoteReachable: Boolean,
+    val overallHealthy: Boolean,
+    val items: List<StorageIntegrityItem>,
+    val serverDiagnosticSummary: String? = null
+)
+
 class SubscriptionRepository(
     private val db: AppDatabase,
     private val apiServiceOverride: SubscriptionApiService? = null,
@@ -352,17 +380,73 @@ class SubscriptionRepository(
             accountType = cleanType,
             email = email,
             phone = phone,
-            recoverySecretHash = recoverySecretHash?.takeIf { it.isNotBlank() },
+            recoverySecretHash = SubscriptionConstants.sanitizeRecoverySecretHash(recoverySecretHash),
             accountStatus = accountStatus?.takeIf { it.isNotBlank() },
             restoreCount = restoreCount
         )
     }
 
-    private suspend fun resolveBoundAccountRequestFields(userId: String): AccountRequestFields {
-        val prof = profileDao.findByCurrentOrOriginalUserId(userId) ?: return AccountRequestFields()
+    private fun mergeRecoverySecretHash(
+        localHash: String?,
+        remoteHash: String?
+    ): String? {
+        val safeLocal = SubscriptionConstants.sanitizeRecoverySecretHash(localHash)
+        val safeRemote = SubscriptionConstants.sanitizeRecoverySecretHash(remoteHash)
+        if (safeRemote == null) return safeLocal
+        if (safeLocal == null) return safeRemote
+        if (SubscriptionConstants.isSha256HexHash(safeLocal) && !SubscriptionConstants.isSha256HexHash(safeRemote)) {
+            return safeLocal
+        }
+        return safeRemote
+    }
+
+    private suspend fun resolveEffectiveRecoveryHash(
+        context: Context?,
+        userId: String,
+        profile: UserDeviceProfileEntity? = null,
+        codeEntity: SubscriptionCodeEntity? = null
+    ): String? {
+        val prof = profile ?: profileDao.findByCurrentOrOriginalUserId(userId)
+        val activeCodeKey = prof?.activeCode?.takeIf { it.isNotBlank() }
+            ?: settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
+        val codeEnt = codeEntity ?: activeCodeKey?.takeIf { it.isNotBlank() }?.let { codeDao.getCode(it) }
+        val accountId = prof?.accountId ?: codeEnt?.boundAccountId
+
+        val rawRoomHash = prof?.recoverySecretHash?.takeIf { it.isNotBlank() }
+            ?: codeEnt?.recoverySecretHash?.takeIf { it.isNotBlank() }
+        val sanitizedRoomHash = SubscriptionConstants.sanitizeRecoverySecretHash(rawRoomHash)
+        val vaultHash = context?.let { SecureRecoveryStore.loadRecoveryHash(it, userId, accountId) }
+        val finalHash = sanitizedRoomHash ?: vaultHash ?: return null
+
+        if (context != null && !SecureRecoveryStore.hasEncryptedVaultEntry(context, userId, accountId)) {
+            SecureRecoveryStore.saveRecoveryHash(context, userId, accountId, finalHash)
+        }
+        if (prof != null && prof.recoverySecretHash != finalHash) {
+            profileDao.updateAccountIdentity(
+                userId = prof.userId,
+                accountId = prof.accountId ?: prof.userId,
+                accountType = prof.accountType,
+                recoverySecretHash = finalHash,
+                updatedAt = maxOf(prof.lastSeenAt, timeProvider.wallClock())
+            )
+        }
+        if (codeEnt != null && codeEnt.recoverySecretHash != finalHash) {
+            codeDao.upsertCode(codeEnt.copy(recoverySecretHash = finalHash))
+        }
+        return finalHash
+    }
+
+    private suspend fun resolveBoundAccountRequestFields(
+        userId: String,
+        context: Context? = null
+    ): AccountRequestFields {
+        val prof = profileDao.findByCurrentOrOriginalUserId(userId) ?: return AccountRequestFields(
+            recoverySecretHash = context?.let { SecureRecoveryStore.loadRecoveryHash(it, userId, null) }
+        )
+        val safeHash = resolveEffectiveRecoveryHash(context, userId, profile = prof)
         if (prof.accountType == SubscriptionConstants.ACCOUNT_TYPE_PENDING) {
             return AccountRequestFields(
-                recoverySecretHash = prof.recoverySecretHash?.takeIf { it.isNotBlank() },
+                recoverySecretHash = safeHash,
                 accountStatus = prof.accountStatus.takeIf { it.isNotBlank() },
                 restoreCount = prof.restoreCount
             )
@@ -370,7 +454,7 @@ class SubscriptionRepository(
         return extractAccountRequestFields(
             rawAccountId = prof.accountId,
             rawAccountType = prof.accountType,
-            recoverySecretHash = prof.recoverySecretHash,
+            recoverySecretHash = safeHash,
             accountStatus = prof.accountStatus,
             restoreCount = prof.restoreCount
         )
@@ -1159,6 +1243,7 @@ class SubscriptionRepository(
         val api = resolveApiService()
         if (api != null) {
             val outcome = verifyViaServerApi(
+                context = context,
                 api = api,
                 snapshot = snapshot,
                 freeState = freeState,
@@ -1218,6 +1303,7 @@ class SubscriptionRepository(
     }
 
     private suspend fun verifyViaServerApi(
+        context: Context,
         api: SubscriptionApiService,
         snapshot: UserNetworkSnapshot,
         freeState: FreeAccessState,
@@ -1235,7 +1321,7 @@ class SubscriptionRepository(
             activeCode = activeCodeKey,
             cachedCodeOverride = cachedCode
         )
-        val localBoundAcctFields = resolveBoundAccountRequestFields(snapshot.userId)
+        val localBoundAcctFields = resolveBoundAccountRequestFields(snapshot.userId, context = context)
         val boundAcctFields = if (explicitAccount != null) {
             extractAccountRequestFields(
                 rawAccountId = explicitAccount.accountId,
@@ -1247,9 +1333,7 @@ class SubscriptionRepository(
         } else {
             localBoundAcctFields
         }
-        val enteredAcctObj = explicitAccount ?: boundAcctFields.accountId?.let { id ->
-            SubscriptionConstants.parseAndNormalizeAccount(id)
-        }
+        val enteredAcctObj = explicitAccount
 
         return try {
             val connectResp = try {
@@ -1315,8 +1399,7 @@ class SubscriptionRepository(
                 (explicitAccount != null ||
                     connectResp?.code() == 404 ||
                     connectBody?.isAccountExplicitlyMissingInDb() == true ||
-                    SubscriptionApiResponse.parseErrorPayload(connectErrStr)?.isAccountExplicitlyMissingInDb() == true ||
-                    (enteredAcctObj != null && connectBody?.doesEnteredAccountMismatchServer(enteredAcctObj.accountId, enteredAcctObj.accountType) == true))
+                    SubscriptionApiResponse.parseErrorPayload(connectErrStr)?.isAccountExplicitlyMissingInDb() == true)
             ) {
                 if (explicitAccount == null) {
                     settingDao.insertSetting(SettingEntity(KEY_ACTIVE_CODE, ""))
@@ -1429,8 +1512,9 @@ class SubscriptionRepository(
                         serverStatus in setOf("active", "subscribed")
 
                     if (recoveredCode.isNotBlank() && sameOrUnboundUser && !isTerminatedStatus && looksSubscribed) {
-                        val serverAcctId = connectBody.resolvedAccountId()
-                        val serverAcctType = connectBody.accountType?.trim()?.takeIf {
+                        val serverIdentity = connectBody.resolveServerAccountIdentity()
+                        val serverAcctId = serverIdentity?.accountId ?: connectBody.resolvedAccountId()
+                        val serverAcctType = serverIdentity?.accountType ?: connectBody.accountType?.trim()?.takeIf {
                             it.isNotBlank() && it != SubscriptionConstants.ACCOUNT_TYPE_PENDING
                         }
 
@@ -1463,7 +1547,9 @@ class SubscriptionRepository(
                                     existingUsed = connectBody.usedContacts,
                                     existingExpiresAt = cachedCode?.expiresAt,
                                     boundAccountId = explicitAccount?.accountId ?: serverAcctId,
-                                    accountType = explicitAccount?.accountType ?: serverAcctType
+                                    accountType = explicitAccount?.accountType ?: serverAcctType,
+                                    recoverySecretHash = localBoundAcctFields.recoverySecretHash,
+                                    context = context
                                 )
                                 return SessionVerifyOutcome(info, effectiveFreeState, true, dbStatus, null, false)
                             }
@@ -1560,7 +1646,9 @@ class SubscriptionRepository(
                                     boundAccountId = explicitAccount?.accountId ?: mergedVerifyBody.resolvedAccountId() ?: serverAcctId,
                                     accountType = explicitAccount?.accountType ?: mergedVerifyBody.accountType?.takeIf {
                                         it.isNotBlank() && it != SubscriptionConstants.ACCOUNT_TYPE_PENDING
-                                    } ?: serverAcctType
+                                    } ?: serverAcctType,
+                                    recoverySecretHash = localBoundAcctFields.recoverySecretHash,
+                                    context = context
                                 )
                                 return SessionVerifyOutcome(info, effectiveFreeState, true, dbStatus, null, false)
                             }
@@ -1586,7 +1674,9 @@ class SubscriptionRepository(
                                     existingUsed = connectBody.usedContacts,
                                     existingExpiresAt = cachedCode?.expiresAt,
                                     boundAccountId = explicitAccount?.accountId ?: serverAcctId,
-                                    accountType = explicitAccount?.accountType ?: serverAcctType
+                                    accountType = explicitAccount?.accountType ?: serverAcctType,
+                                    recoverySecretHash = localBoundAcctFields.recoverySecretHash,
+                                    context = context
                                 )
                                 return SessionVerifyOutcome(info, effectiveFreeState, true, dbStatus, null, false)
                             }
@@ -1602,6 +1692,40 @@ class SubscriptionRepository(
                             errorMessage = connectBody.resolvedErrorMessage().ifBlank { MSG_ACCOUNT_NOT_IN_DATABASE },
                             isConnectionError = false
                         )
+                    }
+                    if (explicitAccount == null) {
+                        val freeSrvIdentity = connectBody.resolveServerAccountIdentity()
+                        val freeSrvHash = connectBody.resolvedRecoverySecretHash()
+                        if (freeSrvIdentity != null || !freeSrvHash.isNullOrBlank()) {
+                            upsertUserProfile(snapshot, activeCode = null)
+                            val prof = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
+                            if (prof != null) {
+                                val (mergedId, mergedType) = mergeAuthoritativeAccountIdentity(
+                                    explicitAccountId = null,
+                                    explicitAccountType = null,
+                                    serverIdentity = freeSrvIdentity,
+                                    existingCodeAccountId = null,
+                                    existingProfile = prof,
+                                    snapshotUserId = snapshot.userId
+                                )
+                                val mergedHash = mergeRecoverySecretHash(prof.recoverySecretHash, freeSrvHash).orEmpty()
+                                if (mergedHash.isNotBlank()) {
+                                    SecureRecoveryStore.saveRecoveryHash(context, snapshot.userId, mergedId, mergedHash)
+                                }
+                                if ((mergedType != SubscriptionConstants.ACCOUNT_TYPE_PENDING &&
+                                        (prof.accountId != mergedId || prof.accountType != mergedType)) ||
+                                    (mergedHash.isNotBlank() && prof.recoverySecretHash != mergedHash)
+                                ) {
+                                    profileDao.updateAccountIdentity(
+                                        userId = prof.userId,
+                                        accountId = mergedId,
+                                        accountType = mergedType,
+                                        recoverySecretHash = mergedHash,
+                                        updatedAt = maxOf(prof.lastSeenAt, timeProvider.wallClock())
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 if (!effectiveFreeState.isExhausted) {
@@ -1674,7 +1798,15 @@ class SubscriptionRepository(
                 val connectedStatus = DbConnectionStatus.Connected("متصل")
                 if (body != null && failureReason == null) {
                     settingDao.insertSetting(SettingEntity(KEY_PENDING_TELEMETRY_SYNC, "0"))
-                    val info = persistActiveSubscription(activeCodeKey, body, snapshot, existingUsed = cachedUsedQuota, existingExpiresAt = cachedCode?.expiresAt)
+                    val info = persistActiveSubscription(
+                        fallbackCode = activeCodeKey,
+                        body = body,
+                        snapshot = snapshot,
+                        existingUsed = cachedUsedQuota,
+                        existingExpiresAt = cachedCode?.expiresAt,
+                        recoverySecretHash = boundAcctFields.recoverySecretHash,
+                        context = context
+                    )
                     SessionVerifyOutcome(info, effectiveFreeState, true, connectedStatus, null, false)
                 } else {
                     if (explicitAccount == null) {
@@ -1958,7 +2090,12 @@ class SubscriptionRepository(
                 isConnectionError = true
             )
 
-        val existingHash = existingProfile?.recoverySecretHash?.takeIf { it.isNotBlank() }
+        val existingHash = resolveEffectiveRecoveryHash(
+            context = context,
+            userId = snapshot.userId,
+            profile = existingProfile,
+            codeEntity = existingEntity
+        )
         val preGeneratedSecret = if (existingHash == null || normalizedAccount != null) {
             SubscriptionConstants.generateRecoverySecret()
         } else {
@@ -1975,6 +2112,7 @@ class SubscriptionRepository(
             }
         val preparedAccountType = normalizedAccount?.accountType
             ?: existingProfile?.accountType?.takeIf { it != SubscriptionConstants.ACCOUNT_TYPE_PENDING }
+        SecureRecoveryStore.saveRecoveryHash(context, snapshot.userId, preparedAccountId, preparedRecoveryHash)
 
         val (authHeader, apiKeyHeader) = resolveAuthHeaders()
         val requestAccountFields = extractAccountRequestFields(
@@ -2278,7 +2416,8 @@ class SubscriptionRepository(
                     existingUsed = existingUsed,
                     boundAccountId = finalAccountId,
                     accountType = finalAccountType,
-                    recoverySecretHash = finalRecoveryHash
+                    recoverySecretHash = finalRecoveryHash,
+                    context = context
                 )
 
                 val remainingMins = info.expiresAt?.let { ((it - now) / 60_000L).coerceAtLeast(0L) } ?: 0L
@@ -2542,6 +2681,7 @@ class SubscriptionRepository(
         val oldUserId = matched.currentUserId.ifBlank { matched.userId }
         val accountId = matched.accountId ?: matched.userId
         val activeCode = matched.activeCode.orEmpty()
+        SecureRecoveryStore.saveRecoveryHash(context, snapshot.userId, accountId, matched.recoverySecretHash ?: enteredHash)
         val remainingMins = matched.subscriptionExpiresAt?.let {
             ((it - now) / 60_000L).coerceAtLeast(0L)
         } ?: matched.remainingMinutes.coerceAtLeast(0L)
@@ -2754,6 +2894,7 @@ class SubscriptionRepository(
 
         val secret = SubscriptionConstants.generateRecoverySecret()
         val secretHash = SubscriptionConstants.hashRecoverySecret(secret)
+        SecureRecoveryStore.saveRecoveryHash(context, snapshot.userId, parsed.accountId, secretHash)
 
         val api = resolveApiService()
         if (api != null) {
@@ -2923,9 +3064,13 @@ class SubscriptionRepository(
         val totalContacts = contactDao.getContactsCountSync()
         val cleanCode = rawCode.trim().uppercase()
         val acctFields = if (normalizedAccount != null) {
-            extractAccountRequestFields(normalizedAccount.accountId, normalizedAccount.accountType)
+            extractAccountRequestFields(
+                rawAccountId = normalizedAccount.accountId,
+                rawAccountType = normalizedAccount.accountType,
+                recoverySecretHash = resolveEffectiveRecoveryHash(context, snapshot.userId)
+            )
         } else {
-            resolveBoundAccountRequestFields(snapshot.userId)
+            resolveBoundAccountRequestFields(snapshot.userId, context = context)
         }
 
         val api = resolveApiService()
@@ -2949,7 +3094,8 @@ class SubscriptionRepository(
                     accountId = acctFields.accountId,
                     accountType = acctFields.accountType,
                     email = acctFields.email,
-                    phone = acctFields.phone
+                    phone = acctFields.phone,
+                    recoverySecretHash = acctFields.recoverySecretHash
                 )
             )
             if (response.isSuccessful) {
@@ -3212,7 +3358,7 @@ class SubscriptionRepository(
         val snapshot = UserIdentityManager.getCachedSnapshot(context, nowMillis = timeProvider.wallClock())
         val totalContacts = contactDao.getContactsCountSync()
         val (authHeader, apiKeyHeader) = resolveAuthHeaders()
-        val acctFields = resolveBoundAccountRequestFields(snapshot.userId)
+        val acctFields = resolveBoundAccountRequestFields(snapshot.userId, context = context)
         try {
             val resp = api.connectAndSyncUser(
                 authorization = authHeader,
@@ -3268,7 +3414,7 @@ class SubscriptionRepository(
         val subDeleted = settingDao.getSetting(KEY_SUB_DELETED)?.value?.toIntOrNull() ?: 0
         val (authHeader, apiKeyHeader) = resolveAuthHeaders()
         val timing = computeSubscriptionTimingTelemetry(snapshot.userId, code, nowMillis = now)
-        val acctFields = resolveBoundAccountRequestFields(snapshot.userId)
+        val acctFields = resolveBoundAccountRequestFields(snapshot.userId, context = context)
         try {
             val resp = api.reportUsage(
                 authorization = authHeader,
@@ -3291,7 +3437,8 @@ class SubscriptionRepository(
                     accountId = acctFields.accountId,
                     accountType = acctFields.accountType,
                     email = acctFields.email,
-                    phone = acctFields.phone
+                    phone = acctFields.phone,
+                    recoverySecretHash = acctFields.recoverySecretHash
                 )
             )
             settingDao.insertSetting(
@@ -3446,6 +3593,10 @@ class SubscriptionRepository(
             remainingSeconds = primary.remainingSeconds
                 ?: pRemMillis?.let { it / 1000L }
                 ?: if (suppressSecondaryDuration) null else sRemMillis?.let { it / 1000L },
+            elapsedMinutes = primary.resolvedElapsedMinutes()
+                ?: if (suppressSecondaryDuration) null else secondary.resolvedElapsedMinutes(),
+            elapsedSeconds = primary.resolvedElapsedSeconds()
+                ?: if (suppressSecondaryDuration) null else secondary.resolvedElapsedSeconds(),
             activatedAt = pAct ?: if (suppressSecondaryDuration) null else secondary.resolvedActivatedAt(),
             expiresAt = pExp ?: if (suppressSecondaryDuration) null else secondary.resolvedExpiresAt(),
             maxContacts = primary.maxContacts?.takeIf { it > 0 } ?: secondary.maxContacts?.takeIf { it > 0 },
@@ -3733,8 +3884,11 @@ class SubscriptionRepository(
         val snapshot = UserIdentityManager.getCachedSnapshot(context, nowMillis = now)
         val deviceId = UserIdentityManager.getImmutableDeviceId(snapshot)
         val planType = resolveCurrentPlanType()
-        val activeCodeKey = settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
+        val profile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
+        val activeCodeKey = settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
+            ?: profile?.activeCode?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
         val timing = computeSubscriptionTimingTelemetry(snapshot.userId, activeCodeKey, nowMillis = now)
+        val recoveryHash = resolveEffectiveRecoveryHash(context, snapshot.userId, profile = profile)
 
         val api = resolveApiService() ?: return@withContext false
         val (authHeader, apiKeyHeader) = resolveAuthHeaders()
@@ -3751,7 +3905,10 @@ class SubscriptionRepository(
                     elapsedMinutes = timing.elapsedMinutes,
                     elapsedSeconds = timing.elapsedSeconds,
                     remainingMinutes = timing.remainingMinutes,
-                    remainingSeconds = timing.remainingSeconds
+                    remainingSeconds = timing.remainingSeconds,
+                    subscriptionStartedAt = timing.startedAt,
+                    subscriptionExpiresAt = timing.expiresAt,
+                    recoverySecretHash = recoveryHash
                 )
             )
             if (resp.isSuccessful) {
@@ -3786,8 +3943,11 @@ class SubscriptionRepository(
         val snapshot = UserIdentityManager.getCachedSnapshot(context, nowMillis = now)
         val deviceId = UserIdentityManager.getImmutableDeviceId(snapshot)
         val planType = resolveCurrentPlanType()
-        val activeCodeKey = settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
+        val profile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
+        val activeCodeKey = settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
+            ?: profile?.activeCode?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
         val timing = computeSubscriptionTimingTelemetry(snapshot.userId, activeCodeKey, nowMillis = now)
+        val recoveryHash = resolveEffectiveRecoveryHash(context, snapshot.userId, profile = profile)
 
         val (authHeader, apiKeyHeader) = resolveAuthHeaders()
         return@withContext try {
@@ -3803,7 +3963,10 @@ class SubscriptionRepository(
                     elapsedMinutes = timing.elapsedMinutes,
                     elapsedSeconds = timing.elapsedSeconds,
                     remainingMinutes = timing.remainingMinutes,
-                    remainingSeconds = timing.remainingSeconds
+                    remainingSeconds = timing.remainingSeconds,
+                    subscriptionStartedAt = timing.startedAt,
+                    subscriptionExpiresAt = timing.expiresAt,
+                    recoverySecretHash = recoveryHash
                 )
             )
             if (resp.isSuccessful) {
@@ -3917,7 +4080,8 @@ class SubscriptionRepository(
         existingExpiresAt: Long? = null,
         boundAccountId: String? = null,
         accountType: String? = null,
-        recoverySecretHash: String? = null
+        recoverySecretHash: String? = null,
+        context: Context? = null
     ): ActiveSubscriptionInfo {
         val now = timeProvider.wallClock()
         val resolvedCode = body.resolvedCode().ifBlank { fallbackCode }.uppercase()
@@ -4154,9 +4318,26 @@ class SubscriptionRepository(
         val resolvedPreventDuplicate = body.preventDuplicatePerDevice ?: existingEntity?.preventDuplicatePerDevice ?: true
         val normalizedMax = body.maxContacts?.takeIf { it > 0 } ?: existingEntity?.maxContacts?.takeIf { it > 0 }
         val effectiveUsed = maxOf(existingUsed, body.usedContacts, existingEntity?.usedContacts ?: 0)
-        val resolvedAccountId = boundAccountId ?: existingEntity?.boundAccountId ?: existingProfile?.accountId ?: snapshot.userId
-        val resolvedAccountType = accountType ?: existingProfile?.accountType ?: SubscriptionConstants.ACCOUNT_TYPE_PENDING
-        val resolvedHash = recoverySecretHash ?: existingEntity?.recoverySecretHash ?: existingProfile?.recoverySecretHash
+        val serverIdentity = body.resolveServerAccountIdentity()
+        val (resolvedAccountId, resolvedAccountType) = mergeAuthoritativeAccountIdentity(
+            explicitAccountId = boundAccountId,
+            explicitAccountType = accountType,
+            serverIdentity = serverIdentity,
+            existingCodeAccountId = existingEntity?.boundAccountId,
+            existingProfile = existingProfile,
+            snapshotUserId = snapshot.userId
+        )
+        val localCandidateHash = SubscriptionConstants.sanitizeRecoverySecretHash(recoverySecretHash)
+            ?: SubscriptionConstants.sanitizeRecoverySecretHash(existingEntity?.recoverySecretHash)
+            ?: SubscriptionConstants.sanitizeRecoverySecretHash(existingProfile?.recoverySecretHash)
+            ?: context?.let { SecureRecoveryStore.loadRecoveryHash(it, snapshot.userId, resolvedAccountId) }
+        val resolvedHash = mergeRecoverySecretHash(
+            localHash = localCandidateHash,
+            remoteHash = body.resolvedRecoverySecretHash()
+        )
+        if (context != null && !resolvedHash.isNullOrBlank()) {
+            SecureRecoveryStore.saveRecoveryHash(context, snapshot.userId, resolvedAccountId, resolvedHash)
+        }
 
         codeDao.upsertCode(
             SubscriptionCodeEntity(
@@ -4203,18 +4384,17 @@ class SubscriptionRepository(
         val refreshedProfile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
         val remainingMins = expiresAt?.let { ((it - now) / 60_000L).coerceAtLeast(0L) } ?: 0L
         if (refreshedProfile != null) {
-            if (resolvedAccountType != SubscriptionConstants.ACCOUNT_TYPE_PENDING &&
-                (
-                    refreshedProfile.accountType != resolvedAccountType ||
-                        refreshedProfile.accountId != resolvedAccountId ||
-                        (!resolvedHash.isNullOrBlank() && refreshedProfile.recoverySecretHash != resolvedHash)
-                    )
+            if ((resolvedAccountType != SubscriptionConstants.ACCOUNT_TYPE_PENDING &&
+                    (refreshedProfile.accountType != resolvedAccountType ||
+                        refreshedProfile.accountId != resolvedAccountId)) ||
+                (!resolvedHash.isNullOrBlank() && refreshedProfile.recoverySecretHash != resolvedHash)
             ) {
                 profileDao.updateAccountIdentity(
                     userId = refreshedProfile.userId,
-                    accountId = resolvedAccountId,
-                    accountType = resolvedAccountType,
-                    recoverySecretHash = resolvedHash ?: refreshedProfile.recoverySecretHash.orEmpty()
+                    accountId = if (resolvedAccountType != SubscriptionConstants.ACCOUNT_TYPE_PENDING) resolvedAccountId else (refreshedProfile.accountId ?: snapshot.userId),
+                    accountType = if (resolvedAccountType != SubscriptionConstants.ACCOUNT_TYPE_PENDING) resolvedAccountType else refreshedProfile.accountType,
+                    recoverySecretHash = resolvedHash ?: refreshedProfile.recoverySecretHash.orEmpty(),
+                    updatedAt = maxOf(refreshedProfile.lastSeenAt, now)
                 )
             }
             profileDao.updateAfterEvent(
@@ -4255,6 +4435,67 @@ class SubscriptionRepository(
             accountStatus = SubscriptionConstants.ACCOUNT_STATUS_ACTIVE,
             restoreCount = refreshedProfile?.restoreCount ?: 0
         )
+    }
+
+    private fun mergeAuthoritativeAccountIdentity(
+        explicitAccountId: String?,
+        explicitAccountType: String?,
+        serverIdentity: gamalsolutions.gamalprojects.autosavecontactscrm.managers.NormalizedAccountIdentity?,
+        existingCodeAccountId: String?,
+        existingProfile: UserDeviceProfileEntity?,
+        snapshotUserId: String
+    ): Pair<String, String> {
+        val cleanExplicitId = explicitAccountId?.trim()?.takeIf {
+            it.isNotBlank() &&
+                !it.equals(SubscriptionConstants.ACCOUNT_TYPE_PENDING, ignoreCase = true) &&
+                !it.startsWith("USR-", ignoreCase = true)
+        }
+        val cleanExplicitType = explicitAccountType?.trim()?.takeIf {
+            it.isNotBlank() && !it.equals(SubscriptionConstants.ACCOUNT_TYPE_PENDING, ignoreCase = true)
+        } ?: cleanExplicitId?.let { SubscriptionConstants.parseAndNormalizeAccount(it)?.accountType }
+
+        val localCandidateRaw = existingProfile?.accountId?.takeIf {
+            it.isNotBlank() &&
+                existingProfile.accountType != SubscriptionConstants.ACCOUNT_TYPE_PENDING &&
+                !it.startsWith("USR-", ignoreCase = true)
+        } ?: existingCodeAccountId?.takeIf {
+            it.isNotBlank() && !it.startsWith("USR-", ignoreCase = true)
+        }
+        val localIdentity = localCandidateRaw?.let { SubscriptionConstants.parseAndNormalizeAccount(it) }
+
+        if (cleanExplicitId != null && cleanExplicitType != null) {
+            return cleanExplicitId to cleanExplicitType
+        }
+        if (serverIdentity != null) {
+            if (localIdentity == null) {
+                return serverIdentity.accountId to serverIdentity.accountType
+            }
+            if (localIdentity.accountType == SubscriptionConstants.ACCOUNT_TYPE_BOTH &&
+                serverIdentity.accountType != SubscriptionConstants.ACCOUNT_TYPE_BOTH
+            ) {
+                val localEmail = localIdentity.accountId.substringBefore('|').trim()
+                val localPhone = localIdentity.accountId.substringAfter('|', "").trim()
+                val matchesLocalBoth = when (serverIdentity.accountType) {
+                    SubscriptionConstants.ACCOUNT_TYPE_EMAIL -> serverIdentity.accountId.equals(localEmail, ignoreCase = true)
+                    SubscriptionConstants.ACCOUNT_TYPE_PHONE ->
+                        gamalsolutions.gamalprojects.autosavecontactscrm.managers.PhoneNumberUtils.areNumbersEqual(localPhone, serverIdentity.accountId)
+                    else -> false
+                }
+                if (matchesLocalBoth) {
+                    return localIdentity.accountId to localIdentity.accountType
+                }
+            }
+            return serverIdentity.accountId to serverIdentity.accountType
+        }
+        if (localIdentity != null) {
+            return localIdentity.accountId to localIdentity.accountType
+        }
+        val fallbackId = existingCodeAccountId?.takeIf { it.isNotBlank() }
+            ?: existingProfile?.accountId?.takeIf { it.isNotBlank() }
+            ?: snapshotUserId
+        val fallbackType = existingProfile?.accountType?.takeIf { it.isNotBlank() }
+            ?: SubscriptionConstants.ACCOUNT_TYPE_PENDING
+        return fallbackId to fallbackType
     }
 
     private fun SubscriptionCodeEntity.toActiveInfo(
@@ -4352,6 +4593,664 @@ class SubscriptionRepository(
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * Runs a comprehensive read-back verification on BOTH local Room SQLite storage
+     * (via PRAGMA integrity_check and cross-table consistency) and remote backend DB
+     * responses (/connect and /verify) without altering active plan terms.
+     */
+    suspend fun verifyStorageIntegrity(context: Context): StorageIntegrityReport = withContext(Dispatchers.IO) {
+        val now = timeProvider.wallClock()
+        val (localDbHealthy, pragmaMessage) = try {
+            db.openHelper.readableDatabase.query("PRAGMA integrity_check").use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val result = cursor.getString(0)?.trim().orEmpty()
+                    (result.equals("ok", ignoreCase = true)) to result.ifBlank { "unknown" }
+                } else {
+                    false to "no_result"
+                }
+            }
+        } catch (t: Throwable) {
+            false to (t.localizedMessage ?: "error")
+        }
+
+        val snapshot = UserIdentityManager.getCachedSnapshot(context, nowMillis = now)
+        refreshStoredRemainingMinutes(snapshot.userId, now)
+        val profile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
+            ?: profileDao.getProfile(snapshot.userId)
+        val activeCodeKey = profile?.activeCode?.takeIf { it.isNotBlank() }
+            ?: settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
+        val codeEntity = activeCodeKey?.takeIf { it.isNotBlank() }?.let { codeDao.getCode(it) }
+        val freeState = getFreeAccessStateSync()
+        val totalContacts = contactDao.getContactsCountSync()
+        val auditCount = auditLogDao.getRecentLogsSync().size
+
+        val localBoundAccount = profile?.accountId?.takeIf {
+            it.isNotBlank() &&
+                profile.accountType != SubscriptionConstants.ACCOUNT_TYPE_PENDING &&
+                !it.startsWith("USR-", ignoreCase = true)
+        } ?: codeEntity?.boundAccountId?.takeIf {
+            it.isNotBlank() && !it.startsWith("USR-", ignoreCase = true)
+        }
+        val localAccountType = profile?.accountType?.takeIf {
+            it != SubscriptionConstants.ACCOUNT_TYPE_PENDING
+        } ?: localBoundAccount?.let { SubscriptionConstants.parseAndNormalizeAccount(it)?.accountType }
+        val localRecoveryHash = resolveEffectiveRecoveryHash(
+            context = context,
+            userId = snapshot.userId,
+            profile = profile,
+            codeEntity = codeEntity
+        )
+        val localStartedAt = normalizeEpochMillis(profile?.subscriptionStartedAt ?: codeEntity?.activatedAt)
+        val localExpiresAt = normalizeEpochMillis(profile?.subscriptionExpiresAt ?: codeEntity?.expiresAt)
+        val localElapsedMins = localStartedAt?.let { start ->
+            val effectiveNow = if (localExpiresAt != null && now > localExpiresAt) localExpiresAt else now
+            ((effectiveNow - start) / 60_000L).coerceAtLeast(0L)
+        }
+        val localRemainingMinsFromExpiry = localExpiresAt?.let { exp ->
+            ((exp - now) / 60_000L).coerceAtLeast(0L)
+        }
+        val localStoredRemainingMins = profile?.remainingMinutes
+
+        val api = resolveApiService()
+        val remoteConfigured = api != null
+        var remoteReachable = false
+        var connectBody: SubscriptionApiResponse? = null
+        var verifyBody: SubscriptionApiResponse? = null
+        var usageBody: SubscriptionApiResponse? = null
+        var connectHttpCode: Int? = null
+        var verifyHttpCode: Int? = null
+        var usageHttpCode: Int? = null
+        var connectErrorNote: String? = null
+        var verifyErrorNote: String? = null
+        var sentTimingSnapshot = SubscriptionTimingTelemetry()
+
+        if (api != null) {
+            if (apiServiceOverride == null) {
+                SubscriptionApiService.clearEndpointTraces()
+            }
+            val (authHeader, apiKeyHeader) = resolveAuthHeaders()
+            val acctFields = if (localBoundAccount != null && localAccountType != null) {
+                extractAccountRequestFields(
+                    rawAccountId = localBoundAccount,
+                    rawAccountType = localAccountType,
+                    recoverySecretHash = localRecoveryHash,
+                    accountStatus = profile?.accountStatus,
+                    restoreCount = profile?.restoreCount
+                )
+            } else {
+                resolveBoundAccountRequestFields(snapshot.userId, context = context)
+            }
+            val timing = computeSubscriptionTimingTelemetry(
+                userId = snapshot.userId,
+                activeCode = activeCodeKey,
+                nowMillis = now,
+                cachedCodeOverride = codeEntity
+            )
+            sentTimingSnapshot = timing
+            try {
+                val cResp = api.connectAndSyncUser(
+                    authorization = authHeader,
+                    apiKey = apiKeyHeader,
+                    request = SubscriptionConnectRequest(
+                        userId = snapshot.userId,
+                        deviceId = UserIdentityManager.getImmutableDeviceId(snapshot),
+                        androidId = snapshot.androidId,
+                        installUuid = snapshot.installUuid,
+                        publicIp = snapshot.publicIp,
+                        localIp = snapshot.localIp,
+                        locationInfo = snapshot.locationInfo,
+                        deviceModel = snapshot.deviceModel,
+                        osVersion = snapshot.osVersion,
+                        networkType = snapshot.networkType,
+                        savedContactsCount = totalContacts,
+                        currentlySavedCount = totalContacts,
+                        deletedContactsCount = freeState.deletedContacts,
+                        freeContactsUsed = freeState.usedContacts,
+                        freeContactsLimit = freeState.limit,
+                        freeTierExhausted = freeState.isExhausted,
+                        planType = if (!activeCodeKey.isNullOrBlank()) "SUBSCRIBED" else if (freeState.isExhausted) "FREE_EXHAUSTED" else "FREE",
+                        activeCode = activeCodeKey,
+                        elapsedMinutes = timing.elapsedMinutes,
+                        elapsedSeconds = timing.elapsedSeconds,
+                        remainingMinutes = timing.remainingMinutes,
+                        remainingSeconds = timing.remainingSeconds,
+                        subscriptionStartedAt = timing.startedAt,
+                        subscriptionExpiresAt = timing.expiresAt,
+                        accountId = acctFields.accountId,
+                        boundAccountId = acctFields.accountId,
+                        accountType = acctFields.accountType,
+                        email = acctFields.email,
+                        phone = acctFields.phone,
+                        recoverySecretHash = acctFields.recoverySecretHash,
+                        accountStatus = acctFields.accountStatus,
+                        restoreCount = acctFields.restoreCount
+                    )
+                )
+                connectHttpCode = cResp.code()
+                if (cResp.isSuccessful) {
+                    remoteReachable = true
+                    connectBody = cResp.body()?.unwrapped()
+                } else {
+                    val errRaw = cResp.errorBody()?.string()
+                    connectErrorNote = extractErrorMessage(errRaw) ?: "HTTP ${cResp.code()}"
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                connectErrorNote = t.localizedMessage?.takeIf { it.isNotBlank() } ?: MSG_CONTACT_OWNER_OFFLINE
+            }
+
+            if (!activeCodeKey.isNullOrBlank()) {
+                try {
+                    val vResp = api.verifySession(
+                        authorization = authHeader,
+                        apiKey = apiKeyHeader,
+                        request = SubscriptionVerifyRequest(
+                            code = activeCodeKey,
+                            userId = snapshot.userId,
+                            deviceId = UserIdentityManager.getImmutableDeviceId(snapshot),
+                            androidId = snapshot.androidId,
+                            publicIp = snapshot.publicIp,
+                            localIp = snapshot.localIp,
+                            deviceModel = snapshot.deviceModel,
+                            savedContactsCount = totalContacts,
+                            usedQuotaCount = codeEntity?.usedContacts ?: 0,
+                            deletedContactsCount = settingDao.getSetting(KEY_SUB_DELETED)?.value?.toIntOrNull() ?: 0,
+                            elapsedMinutes = timing.elapsedMinutes,
+                            elapsedSeconds = timing.elapsedSeconds,
+                            remainingMinutes = timing.remainingMinutes,
+                            remainingSeconds = timing.remainingSeconds,
+                            subscriptionStartedAt = timing.startedAt,
+                            subscriptionExpiresAt = timing.expiresAt,
+                            accountId = acctFields.accountId,
+                            boundAccountId = acctFields.accountId,
+                            accountType = acctFields.accountType,
+                            email = acctFields.email,
+                            phone = acctFields.phone,
+                            recoverySecretHash = acctFields.recoverySecretHash,
+                            accountStatus = acctFields.accountStatus
+                        )
+                    )
+                    verifyHttpCode = vResp.code()
+                    if (vResp.isSuccessful) {
+                        remoteReachable = true
+                        verifyBody = vResp.body()?.unwrapped()
+                    } else {
+                        val errRaw = vResp.errorBody()?.string()
+                        verifyErrorNote = extractErrorMessage(errRaw) ?: "HTTP ${vResp.code()}"
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    verifyErrorNote = "${t.javaClass.simpleName}: ${t.localizedMessage ?: "خطأ في القراءة"}"
+                }
+
+                val verifyLacksTiming = verifyBody != null &&
+                    (verifyBody.resolvedElapsedMillis() == null ||
+                        (verifyBody.resolvedRemainingMillis() == null && verifyBody.resolvedExpiresAt() == null))
+                if (verifyLacksTiming) {
+                    try {
+                        val uResp = api.reportUsage(
+                            authorization = authHeader,
+                            apiKey = apiKeyHeader,
+                            request = SubscriptionUsageRequest(
+                                code = activeCodeKey,
+                                userId = snapshot.userId,
+                                deviceId = UserIdentityManager.getImmutableDeviceId(snapshot),
+                                publicIp = snapshot.publicIp,
+                                usedContacts = codeEntity?.usedContacts ?: 0,
+                                totalContacts = totalContacts,
+                                deletedContactsCount = settingDao.getSetting(KEY_SUB_DELETED)?.value?.toIntOrNull() ?: 0,
+                                planType = "SUBSCRIBED",
+                                elapsedMinutes = timing.elapsedMinutes,
+                                elapsedSeconds = timing.elapsedSeconds,
+                                remainingMinutes = timing.remainingMinutes,
+                                remainingSeconds = timing.remainingSeconds,
+                                subscriptionStartedAt = timing.startedAt,
+                                subscriptionExpiresAt = timing.expiresAt,
+                                accountId = acctFields.accountId,
+                                accountType = acctFields.accountType,
+                                email = acctFields.email,
+                                phone = acctFields.phone,
+                                recoverySecretHash = acctFields.recoverySecretHash
+                            )
+                        )
+                        usageHttpCode = uResp.code()
+                        if (uResp.isSuccessful) {
+                            usageBody = uResp.body()?.unwrapped()
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+
+        val traces = if (apiServiceOverride == null) {
+            SubscriptionApiService.getRecentEndpointTraces()
+        } else {
+            emptyMap()
+        }
+        val connectTrace = traces["connect"]
+        val verifyTrace = traces["verify"]
+        val usageTrace = traces["usage"]
+        val returnedServerKeys = (
+            connectTrace?.returnedKeys.orEmpty() +
+                verifyTrace?.returnedKeys.orEmpty() +
+                usageTrace?.returnedKeys.orEmpty()
+            ).distinct()
+        val combinedLeafMap = buildMap {
+            connectTrace?.leafValuesByKey?.let { putAll(it) }
+            usageTrace?.leafValuesByKey?.let { putAll(it) }
+            verifyTrace?.leafValuesByKey?.let { putAll(it) }
+        }
+
+        val preserveMonthly = codeEntity?.isLockedOneMonthBaseline() == true
+        val verifyOrUsage = when {
+            verifyBody != null && usageBody != null -> mergePayloadWithFallback(
+                primary = verifyBody,
+                secondary = usageBody,
+                preserveMonthlyBaseline = preserveMonthly
+            )
+            else -> verifyBody ?: usageBody
+        }
+        val combinedRemote = verifyOrUsage?.let { v ->
+            mergePayloadWithFallback(
+                primary = v,
+                secondary = connectBody,
+                preserveMonthlyBaseline = preserveMonthly
+            )
+        } ?: connectBody
+
+        val endpointStatusLine = buildList {
+            connectHttpCode?.let { add("connect:$it") } ?: connectErrorNote?.let { add("connect:خطأ") }
+            if (!activeCodeKey.isNullOrBlank()) {
+                verifyHttpCode?.let { add("verify:$it") } ?: verifyErrorNote?.let { add("verify:خطأ") }
+                usageHttpCode?.let { add("usage:$it") }
+            }
+        }.joinToString(" • ").ifBlank { "HTTP" }
+
+        val items = mutableListOf<StorageIntegrityItem>()
+
+        // 1. Local SQLite file & records integrity
+        items.add(
+            StorageIntegrityItem(
+                id = "local_db",
+                title = "سلامة قاعدة البيانات المحلية",
+                localSummary = if (localDbHealthy) {
+                    "سليمة ($pragmaMessage) • $totalContacts عميل • $auditCount حدث"
+                } else {
+                    "خلل في الفحص ($pragmaMessage)"
+                },
+                remoteSummary = when {
+                    !remoteConfigured -> "الخادم غير مضبوط"
+                    !remoteReachable -> "تعذر الوصول للخادم (${connectErrorNote ?: verifyErrorNote ?: "غير متصل"})"
+                    verifyErrorNote != null -> "الاتصال جزئي ($endpointStatusLine • verify: $verifyErrorNote)"
+                    else -> "الخادم استجاب بنجاح ($endpointStatusLine)"
+                },
+                state = when {
+                    !localDbHealthy -> StorageCheckState.FAILED
+                    !remoteConfigured -> StorageCheckState.UNAVAILABLE
+                    !remoteReachable -> StorageCheckState.WARNING
+                    verifyErrorNote != null -> StorageCheckState.WARNING
+                    else -> StorageCheckState.VERIFIED
+                }
+            )
+        )
+
+        // 2. Email / Phone binding verification (and pull admin-updated server identity if available)
+        val fallbackLeafEmail = combinedLeafMap.entries.firstOrNull { (k, v) ->
+            (k.endsWith("email") || k.endsWith("account_id") || k.endsWith("accountid")) && v.contains('@')
+        }?.value?.lowercase()
+        val fallbackLeafPhone = combinedLeafMap.entries.firstOrNull { (k, v) ->
+            (k.endsWith("phone") || k.endsWith("mobile") || k.endsWith("whatsapp") || k.endsWith("phone_number") || k.endsWith("phonenumber")) &&
+                v.any(Char::isDigit) && !v.contains('@')
+        }?.value
+        val serverParsedIdentity = combinedRemote?.resolveServerAccountIdentity() ?: run {
+            val rawCombined = when {
+                fallbackLeafEmail != null && fallbackLeafPhone != null -> "$fallbackLeafEmail|$fallbackLeafPhone"
+                fallbackLeafEmail != null -> fallbackLeafEmail
+                fallbackLeafPhone != null -> fallbackLeafPhone
+                else -> null
+            }
+            rawCombined?.let { SubscriptionConstants.parseAndNormalizeAccount(it) }
+        }
+        val remoteHash = combinedRemote?.resolvedRecoverySecretHash()
+            ?: combinedLeafMap.entries.firstOrNull { (k, v) ->
+                (k.endsWith("recovery_secret_hash") || k.endsWith("recoverysecrethash") || k.endsWith("recovery_hash") || k.endsWith("recovery_key_hash") || k.endsWith("secret_hash")) &&
+                    v.isNotBlank()
+            }?.value?.let { SubscriptionConstants.sanitizeRecoverySecretHash(it) }
+
+        var effectiveLocalBoundAccount = localBoundAccount
+        var effectiveLocalAccountType = localAccountType
+        var effectiveLocalRecoveryHash = localRecoveryHash
+        var syncedAccountFromServer = false
+        if (combinedRemote?.isAccountExplicitlyMissingInDb() != true &&
+            (serverParsedIdentity != null || !remoteHash.isNullOrBlank())
+        ) {
+            val (mergedAcctId, mergedAcctType) = mergeAuthoritativeAccountIdentity(
+                explicitAccountId = null,
+                explicitAccountType = null,
+                serverIdentity = serverParsedIdentity,
+                existingCodeAccountId = codeEntity?.boundAccountId,
+                existingProfile = profile,
+                snapshotUserId = snapshot.userId
+            )
+            val mergedHash = mergeRecoverySecretHash(effectiveLocalRecoveryHash, remoteHash).orEmpty()
+            val needsIdentitySync = mergedAcctType != SubscriptionConstants.ACCOUNT_TYPE_PENDING && (
+                effectiveLocalBoundAccount == null ||
+                    !effectiveLocalBoundAccount.equals(mergedAcctId, ignoreCase = true) ||
+                    effectiveLocalAccountType != mergedAcctType ||
+                    (mergedHash.isNotBlank() && effectiveLocalRecoveryHash != mergedHash)
+                )
+            if (needsIdentitySync || (effectiveLocalRecoveryHash == null && mergedHash.isNotBlank())) {
+                upsertUserProfile(snapshot, activeCode = activeCodeKey)
+                val targetProf = profileDao.findByCurrentOrOriginalUserId(snapshot.userId) ?: profile
+                if (targetProf != null && (mergedAcctType != SubscriptionConstants.ACCOUNT_TYPE_PENDING || mergedHash.isNotBlank())) {
+                    profileDao.updateAccountIdentity(
+                        userId = targetProf.userId,
+                        accountId = if (mergedAcctType != SubscriptionConstants.ACCOUNT_TYPE_PENDING) mergedAcctId else (targetProf.accountId ?: snapshot.userId),
+                        accountType = if (mergedAcctType != SubscriptionConstants.ACCOUNT_TYPE_PENDING) mergedAcctType else targetProf.accountType,
+                        recoverySecretHash = mergedHash,
+                        updatedAt = maxOf(targetProf.lastSeenAt, now)
+                    )
+                }
+                if (codeEntity != null) {
+                    codeDao.upsertCode(
+                        codeEntity.copy(
+                            boundAccountId = if (mergedAcctType != SubscriptionConstants.ACCOUNT_TYPE_PENDING) mergedAcctId else codeEntity.boundAccountId,
+                            recoverySecretHash = mergedHash.takeIf { it.isNotBlank() } ?: codeEntity.recoverySecretHash
+                        )
+                    )
+                }
+                if (mergedHash.isNotBlank()) {
+                    SecureRecoveryStore.saveRecoveryHash(context, snapshot.userId, mergedAcctId, mergedHash)
+                }
+                if (mergedAcctType != SubscriptionConstants.ACCOUNT_TYPE_PENDING) {
+                    effectiveLocalBoundAccount = mergedAcctId
+                    effectiveLocalAccountType = mergedAcctType
+                    syncedAccountFromServer = serverParsedIdentity != null
+                }
+                if (mergedHash.isNotBlank()) {
+                    effectiveLocalRecoveryHash = mergedHash
+                }
+            }
+        }
+        val vaultProtected = effectiveLocalRecoveryHash != null &&
+            SecureRecoveryStore.hasEncryptedVaultEntry(context, snapshot.userId, effectiveLocalBoundAccount)
+
+        val remoteEmailOrPhone = combinedRemote?.resolvedEmail()
+            ?: combinedRemote?.resolvedPhone()
+            ?: combinedRemote?.resolvedAccountId()?.takeIf {
+                !it.equals(SubscriptionConstants.ACCOUNT_TYPE_PENDING, ignoreCase = true) &&
+                    !it.startsWith("USR-", ignoreCase = true)
+            }
+            ?: fallbackLeafEmail
+            ?: fallbackLeafPhone
+        val remoteMissingAccount = combinedRemote?.isAccountExplicitlyMissingInDb() == true
+        val remoteMismatchedAccount = !syncedAccountFromServer &&
+            effectiveLocalBoundAccount != null &&
+            effectiveLocalAccountType != null &&
+            combinedRemote?.doesEnteredAccountMismatchServer(effectiveLocalBoundAccount, effectiveLocalAccountType) == true
+        val remoteConfirmedAccount = effectiveLocalBoundAccount != null &&
+            effectiveLocalAccountType != null &&
+            (syncedAccountFromServer ||
+                combinedRemote?.isServerConfirmingEnteredAccount(effectiveLocalBoundAccount, effectiveLocalAccountType) == true ||
+                (remoteEmailOrPhone != null && (remoteEmailOrPhone.equals(effectiveLocalBoundAccount, ignoreCase = true) ||
+                    gamalsolutions.gamalprojects.autosavecontactscrm.managers.PhoneNumberUtils.areNumbersEqual(effectiveLocalBoundAccount, remoteEmailOrPhone))))
+
+        items.add(
+            StorageIntegrityItem(
+                id = "account_identity",
+                title = "البريد الإلكتروني / رقم الهاتف",
+                localSummary = if (effectiveLocalBoundAccount != null) {
+                    if (syncedAccountFromServer && localBoundAccount == null) {
+                        "تم الجلب من الخادم وحفظه محلياً: $effectiveLocalBoundAccount"
+                    } else {
+                        "مخزن محلياً: $effectiveLocalBoundAccount"
+                    }
+                } else {
+                    "غير مخزن محلياً (الحساب بانتظار الربط)"
+                },
+                remoteSummary = when {
+                    !remoteConfigured -> "الخادم غير مضبوط"
+                    !remoteReachable -> "تعذر التحقق عن بُعد (${connectErrorNote ?: verifyErrorNote ?: "غير متصل"})"
+                    remoteMissingAccount -> "غير موجود في قاعدة البيانات البعيدة!"
+                    remoteMismatchedAccount -> "غير مطابق للمخزن على الخادم (${remoteEmailOrPhone ?: "-"})"
+                    remoteConfirmedAccount -> "مخزن ومؤكد على الخادم (${remoteEmailOrPhone ?: effectiveLocalBoundAccount})"
+                    remoteEmailOrPhone != null -> "مؤكد على الخادم: $remoteEmailOrPhone"
+                    verifyErrorNote != null -> "تعذر التأكيد من الخادم (verify: $verifyErrorNote)"
+                    effectiveLocalBoundAccount != null -> "تم إرسال الحساب للخادم ($endpointStatusLine)، ولم يُعده في الرد"
+                    else -> "غير مسجل محلياً ولا على الخادم بعد"
+                },
+                state = when {
+                    effectiveLocalBoundAccount == null -> StorageCheckState.WARNING
+                    remoteMissingAccount || remoteMismatchedAccount -> StorageCheckState.FAILED
+                    !remoteConfigured || !remoteReachable -> StorageCheckState.WARNING
+                    remoteConfirmedAccount || remoteEmailOrPhone != null -> StorageCheckState.VERIFIED
+                    else -> StorageCheckState.WARNING
+                }
+            )
+        )
+
+        // 3. Recovery secret hash verification
+        val remoteHashMatched = effectiveLocalRecoveryHash != null &&
+            remoteHash != null &&
+            effectiveLocalRecoveryHash.equals(remoteHash, ignoreCase = true)
+        val localHashLooksPlaintext = effectiveLocalRecoveryHash != null &&
+            SubscriptionConstants.isPlaintextRecoverySecret(effectiveLocalRecoveryHash)
+        items.add(
+            StorageIntegrityItem(
+                id = "recovery_hash",
+                title = "رمز الاستعادة المشفّر",
+                localSummary = when {
+                    effectiveLocalRecoveryHash == null -> "غير مخزن محلياً بعد"
+                    localHashLooksPlaintext -> "تحذير: الرمز غير مشفّر محلياً!"
+                    vaultProtected -> "محفوظ ومشفّر محلياً بأمان (AES-256-GCM + SHA-256: ${effectiveLocalRecoveryHash.take(8)}…)"
+                    else -> "محفوظ ومشفّر محلياً (SHA-256: ${effectiveLocalRecoveryHash.take(8)}…)"
+                },
+                remoteSummary = when {
+                    !remoteConfigured -> "الخادم غير مضبوط"
+                    !remoteReachable -> "تعذر التحقق عن بُعد"
+                    remoteHashMatched -> "مخزن ومطابق على الخادم (تم إرسال النسخة المشفّرة)"
+                    remoteHash != null && effectiveLocalRecoveryHash != null -> "مختلف عن البصمة المحلية على الخادم!"
+                    verifyErrorNote != null -> "تعذر التأكيد من الخادم (verify: $verifyErrorNote)"
+                    effectiveLocalRecoveryHash != null -> "تم إرسال النسخة المشفّرة للخادم ($endpointStatusLine)، ولم يُرجعها في رده"
+                    else -> "غير متوفر"
+                },
+                state = when {
+                    localHashLooksPlaintext -> StorageCheckState.FAILED
+                    effectiveLocalRecoveryHash == null -> StorageCheckState.WARNING
+                    remoteHash != null && !remoteHashMatched -> StorageCheckState.FAILED
+                    !remoteConfigured || !remoteReachable -> StorageCheckState.WARNING
+                    remoteHashMatched -> StorageCheckState.VERIFIED
+                    else -> StorageCheckState.WARNING
+                }
+            )
+        )
+
+        // 4. Start date & elapsed duration verification (with leaf-map fallback)
+        fun lookupLeafNumber(vararg suffixes: String): Long? =
+            combinedLeafMap.entries.firstOrNull { (k, _) ->
+                suffixes.any { s -> k == s || k.endsWith(".$s") }
+            }?.value?.let { raw ->
+                raw.toLongOrNull() ?: raw.toDoubleOrNull()?.toLong()
+            }
+
+        fun lookupLeafEpoch(vararg suffixes: String): Long? =
+            combinedLeafMap.entries.firstOrNull { (k, _) ->
+                suffixes.any { s -> k == s || k.endsWith(".$s") }
+            }?.value?.let { raw ->
+                normalizeEpochMillis(FlexibleLongAdapterFactory.parseTimestampString(raw))
+            }
+
+        val leafExpiresAt = lookupLeafEpoch(
+            "expires_at", "expiresat", "end_date", "enddate", "expire_at", "expireat",
+            "expiry_at", "expiryat", "expiry_date", "expiration_date", "expired_at",
+            "valid_until", "subscription_expires_at", "subscriptionexpiresat",
+            "subscription_end", "subscriptionend", "subscription_end_date"
+        )
+        val leafRemainingMillis = lookupLeafNumber("remaining_seconds", "remainingseconds", "expires_in_seconds", "expiresinseconds", "left_seconds", "leftseconds")
+            ?.takeIf { it > 0L }?.let { it * 1000L }
+            ?: lookupLeafNumber("remaining_minutes", "remainingminutes", "expires_in_minutes", "expiresinminutes", "left_minutes", "leftminutes")
+                ?.takeIf { it > 0L }?.let { it * 60_000L }
+            ?: lookupLeafNumber("remaining_hours", "remaininghours")
+                ?.takeIf { it > 0L }?.let { it * 3_600_000L }
+            ?: lookupLeafNumber("remaining_days", "remainingdays", "expires_in_days", "expiresindays")
+                ?.takeIf { it > 0L }?.let { it * 86_400_000L }
+
+        val remoteExpiresAt = normalizeEpochMillis(combinedRemote?.resolvedExpiresAt())
+            ?: leafExpiresAt
+            ?: combinedRemote?.resolvedRemainingMillis()?.let { now + it }
+            ?: leafRemainingMillis?.let { now + it }
+
+        val leafStartedAt = lookupLeafEpoch(
+            "activated_at", "activatedat", "started_at", "startedat", "start_date", "startdate",
+            "subscription_started_at", "subscriptionstartedat", "subscription_start", "subscriptionstart",
+            "activated_date", "activateddate", "activation_date", "activationdate", "used_at", "redeemed_at"
+        )
+        val remoteStartedAt = normalizeEpochMillis(combinedRemote?.resolvedActivatedAt()) ?: leafStartedAt
+
+        val leafElapsedMins = lookupLeafNumber("elapsed_ms", "elapsedmillis")?.takeIf { it >= 0L }?.let { it / 60_000L }
+            ?: lookupLeafNumber("elapsed_seconds", "elapsedseconds", "consumed_seconds", "consumedseconds")?.takeIf { it >= 0L }?.let { it / 60L }
+            ?: lookupLeafNumber("elapsed_minutes", "elapsedminutes", "consumed_minutes", "consumedminutes", "used_minutes", "usedminutes")?.takeIf { it >= 0L }
+            ?: lookupLeafNumber("elapsed_hours", "elapsedhours")?.takeIf { it >= 0L }?.let { it * 60L }
+        val remoteElapsedMins = combinedRemote?.resolvedElapsedMillis()?.let { it / 60_000L } ?: leafElapsedMins
+        val remoteCode = combinedRemote?.resolvedCode()?.uppercase()?.takeIf { it.isNotBlank() }
+        val elapsedHours = (localElapsedMins ?: 0L) / 60L
+        val elapsedRemMins = (localElapsedMins ?: 0L) % 60L
+        val startMismatch = localStartedAt != null &&
+            remoteStartedAt != null &&
+            kotlin.math.abs(localStartedAt - remoteStartedAt) > 2L * 3_600_000L
+        val elapsedDriftMismatch = localElapsedMins != null &&
+            remoteElapsedMins != null &&
+            kotlin.math.abs(localElapsedMins - remoteElapsedMins) > 12L * 60L
+        val remoteElapsedConfirmed = (remoteStartedAt != null && !startMismatch && (remoteCode == null || remoteCode == activeCodeKey)) ||
+            (remoteElapsedMins != null && !elapsedDriftMismatch && (remoteCode == null || remoteCode == activeCodeKey))
+        items.add(
+            StorageIntegrityItem(
+                id = "elapsed_duration",
+                title = "تاريخ البدء والمدة المستهلكة",
+                localSummary = if (!activeCodeKey.isNullOrBlank() && localStartedAt != null) {
+                    "مخزن ($activeCodeKey) • مستهلك: ${elapsedHours} س ${elapsedRemMins} د (${localElapsedMins ?: 0L} د)"
+                } else {
+                    "على الخطة المجانية (${freeState.usedContacts}/${freeState.limit} جهة اتصال)"
+                },
+                remoteSummary = when {
+                    activeCodeKey.isNullOrBlank() -> if (remoteReachable) "متصل (بدون اشتراك مدفوع)" else "غير متصل"
+                    !remoteConfigured -> "الخادم غير مضبوط"
+                    !remoteReachable -> "تعذر التحقق عن بُعد"
+                    startMismatch -> "تاريخ البدء على الخادم يختلف عن المحلي!"
+                    elapsedDriftMismatch -> "المدة المستهلكة على الخادم (${remoteElapsedMins!! / 60L} س) تختلف عن المحلي!"
+                    remoteStartedAt != null && (remoteCode == null || remoteCode == activeCodeKey) ->
+                        "تم تطابق تاريخ البدء والمدة المستهلكة على الخادم"
+                    remoteElapsedMins != null && (remoteCode == null || remoteCode == activeCodeKey) ->
+                        "مؤكد على الخادم: ${remoteElapsedMins / 60L} س ${remoteElapsedMins % 60L} د مستهلكة"
+                    verifyErrorNote != null -> "تعذر التأكيد من الخادم (verify: $verifyErrorNote)"
+                    else -> "تم إرسال (${sentTimingSnapshot.elapsedMinutes ?: 0L} د) للخادم ($endpointStatusLine) — الخادم لا يُرجع حقول المدة في ردّه"
+                },
+                state = when {
+                    activeCodeKey.isNullOrBlank() -> if (localDbHealthy) StorageCheckState.VERIFIED else StorageCheckState.FAILED
+                    localStartedAt == null -> StorageCheckState.WARNING
+                    startMismatch -> StorageCheckState.FAILED
+                    elapsedDriftMismatch -> StorageCheckState.WARNING
+                    !remoteConfigured || !remoteReachable -> StorageCheckState.WARNING
+                    remoteElapsedConfirmed -> StorageCheckState.VERIFIED
+                    else -> StorageCheckState.WARNING
+                }
+            )
+        )
+
+        // 5. Expiry date & remaining duration verification
+        val localRemainingDrift = localRemainingMinsFromExpiry != null &&
+            localStoredRemainingMins != null &&
+            kotlin.math.abs(localRemainingMinsFromExpiry - localStoredRemainingMins) > 10L
+        val remoteExpiryMismatch = localExpiresAt != null &&
+            remoteExpiresAt != null &&
+            kotlin.math.abs(localExpiresAt - remoteExpiresAt) > 12L * 3_600_000L
+        val remDays = (localRemainingMinsFromExpiry ?: 0L) / 1440L
+        val remHours = ((localRemainingMinsFromExpiry ?: 0L) % 1440L) / 60L
+        items.add(
+            StorageIntegrityItem(
+                id = "remaining_duration",
+                title = "المدة المتبقية من الاشتراك",
+                localSummary = if (localExpiresAt != null && localRemainingMinsFromExpiry != null) {
+                    "مخزن: ${remDays} يوم و ${remHours} ساعة ($localRemainingMinsFromExpiry دقيقة)"
+                } else {
+                    "متبقي مجاني: ${freeState.remainingContacts} جهة اتصال"
+                },
+                remoteSummary = when {
+                    activeCodeKey.isNullOrBlank() -> if (remoteReachable) "رصيد المجاني متزامن مع الخادم" else "غير متصل"
+                    !remoteConfigured -> "الخادم غير مضبوط"
+                    !remoteReachable -> "تعذر التحقق عن بُعد"
+                    remoteExpiryMismatch -> {
+                        val srvDays = ((remoteExpiresAt!! - now) / 86_400_000L).coerceAtLeast(0L)
+                        "تفاوت! الخادم أعاد ${srvDays} يوم بينما المحلي ${remDays} يوم"
+                    }
+                    remoteExpiresAt != null -> "مخزن ومطابق على الخادم ($remDays يوم متبقية)"
+                    verifyErrorNote != null -> "تعذر التأكيد من الخادم (verify: $verifyErrorNote)"
+                    else -> "تم إرسال (${sentTimingSnapshot.remainingMinutes ?: 0L} د) للخادم ($endpointStatusLine) — الخادم لا يُرجع حقول المدة في ردّه"
+                },
+                state = when {
+                    activeCodeKey.isNullOrBlank() -> if (localDbHealthy) StorageCheckState.VERIFIED else StorageCheckState.FAILED
+                    localExpiresAt == null || localRemainingDrift -> StorageCheckState.WARNING
+                    remoteExpiryMismatch -> StorageCheckState.WARNING
+                    !remoteConfigured || !remoteReachable -> StorageCheckState.WARNING
+                    remoteExpiresAt != null -> StorageCheckState.VERIFIED
+                    else -> StorageCheckState.WARNING
+                }
+            )
+        )
+
+        val missingEchoFields = buildList {
+            if (!activeCodeKey.isNullOrBlank() && remoteConfigured && remoteReachable) {
+                if (remoteEmailOrPhone == null && effectiveLocalBoundAccount != null) add("email/phone")
+                if (remoteHash == null && effectiveLocalRecoveryHash != null) add("recovery_secret_hash")
+                if (remoteStartedAt == null && remoteElapsedMins == null) add("activated_at / elapsed_minutes")
+                if (remoteExpiresAt == null) add("expires_at / remaining_minutes")
+            }
+        }
+        val diagnosticParts = buildList {
+            if (remoteConfigured) {
+                add("حالة الاستجابة: $endpointStatusLine")
+                if (!activeCodeKey.isNullOrBlank()) {
+                    add(
+                        "البيانات المرسلة للخادم: elapsed=${sentTimingSnapshot.elapsedMinutes ?: 0L} د • " +
+                            "remaining=${sentTimingSnapshot.remainingMinutes ?: 0L} د • " +
+                            "recovery_hash=${if (effectiveLocalRecoveryHash != null) "مشفّر (SHA-256)" else "غير متوفر"}"
+                    )
+                }
+                if (verifyErrorNote != null) add("ملاحظة verify: $verifyErrorNote")
+                if (connectErrorNote != null) add("ملاحظة connect: $connectErrorNote")
+                if (returnedServerKeys.isNotEmpty()) {
+                    add("الحقول المُعادة من الخادم: ${returnedServerKeys.take(15).joinToString(", ")}")
+                } else if (remoteReachable && apiServiceOverride == null) {
+                    add("الحقول المُعادة من الخادم: استجابة فارغة بدون حقول JSON")
+                }
+                if (missingEchoFields.isNotEmpty()) {
+                    add("استلمها الخادم دون إرجاعها في الرد (يلزم دعمها في رد السيرفر): ${missingEchoFields.joinToString(", ")}")
+                }
+                if (effectiveLocalBoundAccount == null && remoteEmailOrPhone == null) {
+                    add("ملاحظة: البريد/الهاتف غير مدخل محلياً أيضاً (بانتظار الربط)")
+                }
+            }
+        }
+        val serverDiagnosticSummary = diagnosticParts.takeIf { it.isNotEmpty() }?.joinToString("\n")
+
+        val overallHealthy = localDbHealthy && items.none { it.state == StorageCheckState.FAILED }
+        StorageIntegrityReport(
+            checkedAtMillis = now,
+            localDbHealthy = localDbHealthy,
+            localDbIntegrityMessage = pragmaMessage,
+            remoteConfigured = remoteConfigured,
+            remoteReachable = remoteReachable,
+            overallHealthy = overallHealthy,
+            items = items,
+            serverDiagnosticSummary = serverDiagnosticSummary
+        )
     }
 
 }

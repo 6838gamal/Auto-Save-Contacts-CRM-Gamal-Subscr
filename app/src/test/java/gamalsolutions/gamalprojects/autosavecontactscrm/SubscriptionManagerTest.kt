@@ -12,6 +12,10 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserIdentityMan
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserNetworkSnapshot
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.ClientSyncBatchRequest
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.ClientSyncItem
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.ConfirmRecoverIdentityRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.ConfirmRecoverIdentityResponse
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.RecoverIdentityRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.RecoverIdentityResponse
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.ServerEndpointConfig
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionActivateRequest
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionApiResponse
@@ -153,6 +157,22 @@ class SubscriptionManagerTest {
             ): Response<SubscriptionApiResponse> {
                 throw IOException("Connection refused")
             }
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> {
+                throw IOException("Connection refused")
+            }
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> {
+                throw IOException("Connection refused")
+            }
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = offlineApi)
@@ -237,6 +257,18 @@ class SubscriptionManagerTest {
             ): Response<SubscriptionApiResponse> {
                 return Response.success(SubscriptionApiResponse(valid = true))
             }
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = liveApi)
@@ -313,6 +345,18 @@ class SubscriptionManagerTest {
             ): Response<SubscriptionApiResponse> {
                 return Response.success(SubscriptionApiResponse(valid = true))
             }
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = inactiveApi)
@@ -372,6 +416,18 @@ class SubscriptionManagerTest {
             ): Response<SubscriptionApiResponse> {
                 return Response.success(SubscriptionApiResponse(valid = true))
             }
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = rejectingApi)
@@ -470,6 +526,18 @@ class SubscriptionManagerTest {
             ): Response<SubscriptionApiResponse> {
                 return Response.success(SubscriptionApiResponse(valid = true))
             }
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = workingApi)
@@ -570,6 +638,18 @@ class SubscriptionManagerTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         // Offline / unconfigured check: TRIAL-2026 has zero special demo bypass anymore
@@ -665,6 +745,18 @@ class SubscriptionManagerTest {
                 syncedBatches.add(request.clients)
                 return Response.success(SubscriptionApiResponse(valid = true, status = "synced"))
             }
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = trackingApi)
@@ -795,6 +887,18 @@ class SubscriptionManagerTest {
                 if (!isOnline) throw IOException("No internet")
                 return Response.success(SubscriptionApiResponse(valid = true))
             }
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = api)
@@ -867,6 +971,18 @@ class SubscriptionManagerTest {
                 clientRequests.add(request)
                 return Response.success(SubscriptionApiResponse(valid = true, status = "synced"))
             }
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = trackingApi)
@@ -1003,6 +1119,18 @@ class SubscriptionManagerTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         db.contactDao().insertContact(
@@ -1110,6 +1238,18 @@ class SubscriptionManagerTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = api)
@@ -1255,6 +1395,18 @@ class SubscriptionManagerTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = renewalApi)
@@ -1333,6 +1485,18 @@ class SubscriptionManagerTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = expiredServerApi)
@@ -1515,6 +1679,18 @@ class SubscriptionManagerTest {
                 apiKey: String?,
                 request: ClientSyncBatchRequest
             ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+            override suspend fun recoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: RecoverIdentityRequest
+            ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+            override suspend fun confirmRecoverIdentity(
+                authorization: String?,
+                apiKey: String?,
+                request: ConfirmRecoverIdentityRequest
+            ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
         }
 
         val repo = SubscriptionRepository(db, apiServiceOverride = api)

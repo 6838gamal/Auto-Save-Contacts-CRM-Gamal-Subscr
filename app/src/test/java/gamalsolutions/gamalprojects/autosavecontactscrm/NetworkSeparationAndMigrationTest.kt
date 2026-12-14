@@ -12,6 +12,10 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.managers.TimeProvider
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserIdentityManager
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserNetworkSnapshot
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.ClientSyncBatchRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.ConfirmRecoverIdentityRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.ConfirmRecoverIdentityResponse
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.RecoverIdentityRequest
+import gamalsolutions.gamalprojects.autosavecontactscrm.network.RecoverIdentityResponse
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionActivateRequest
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionApiResponse
 import gamalsolutions.gamalprojects.autosavecontactscrm.network.SubscriptionApiService
@@ -552,5 +556,17 @@ class NetworkSeparationAndMigrationTest {
             apiKey: String?,
             request: ClientSyncBatchRequest
         ): Response<SubscriptionApiResponse> = Response.success(SubscriptionApiResponse(valid = true))
+
+        override suspend fun recoverIdentity(
+            authorization: String?,
+            apiKey: String?,
+            request: RecoverIdentityRequest
+        ): Response<RecoverIdentityResponse> = Response.success(RecoverIdentityResponse(found = false))
+
+        override suspend fun confirmRecoverIdentity(
+            authorization: String?,
+            apiKey: String?,
+            request: ConfirmRecoverIdentityRequest
+        ): Response<ConfirmRecoverIdentityResponse> = Response.success(ConfirmRecoverIdentityResponse(success = false))
     }
 }

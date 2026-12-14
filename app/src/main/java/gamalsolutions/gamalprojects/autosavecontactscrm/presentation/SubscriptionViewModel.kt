@@ -23,6 +23,7 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.MigrationBi
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ReactivationResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RestoreAccountResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ReviewRequestResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.StorageIntegrityReport
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.SubscriptionRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -133,6 +134,12 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
 
     private val _migrationError = MutableStateFlow<String?>(null)
     val migrationError: StateFlow<String?> = _migrationError.asStateFlow()
+
+    private val _isCheckingStorageIntegrity = MutableStateFlow(false)
+    val isCheckingStorageIntegrity: StateFlow<Boolean> = _isCheckingStorageIntegrity.asStateFlow()
+
+    private val _storageIntegrityReport = MutableStateFlow<StorageIntegrityReport?>(null)
+    val storageIntegrityReport: StateFlow<StorageIntegrityReport?> = _storageIntegrityReport.asStateFlow()
 
     val hasAppAccess: StateFlow<Boolean> = combine(
         _activeSubscription,
@@ -315,6 +322,22 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
                 accountInput = accountInput,
                 onAutoUnlocked = onAutoUnlocked
             )
+        }
+    }
+
+    fun onIdentityRecovered(
+        oldUserId: String,
+        onCompleted: (() -> Unit)? = null
+    ) {
+        UserIdentityManager.saveUserIdentity(getApplication(), oldUserId)
+        _identitySnapshot.value = UserIdentityManager.getCachedSnapshot(getApplication())
+        viewModelScope.launch {
+            performConnectionAndClientSync(
+                showCheckingState = true,
+                accountInput = "",
+                onAutoUnlocked = null
+            )
+            onCompleted?.invoke()
         }
     }
 
@@ -560,6 +583,19 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
                 DatabaseBackupHelper.backupDatabaseFiles(getApplication(), tag = "manual")
             }
             onResult(backup.copiedFiles.map { it.absolutePath })
+        }
+    }
+
+    fun verifyStorageIntegrity() {
+        if (_isCheckingStorageIntegrity.value) return
+        viewModelScope.launch {
+            _isCheckingStorageIntegrity.value = true
+            try {
+                val report = repo.verifyStorageIntegrity(getApplication())
+                _storageIntegrityReport.value = report
+            } finally {
+                _isCheckingStorageIntegrity.value = false
+            }
         }
     }
 

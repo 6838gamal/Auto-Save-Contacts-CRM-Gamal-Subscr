@@ -1,6 +1,7 @@
 package gamalsolutions.gamalprojects.autosavecontactscrm
 
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.AppPreferences
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ExistingContactsNamingMode
 import gamalsolutions.gamalprojects.autosavecontactscrm.presentation.AppLanguage
 import gamalsolutions.gamalprojects.autosavecontactscrm.presentation.DeveloperContactInfo
 import gamalsolutions.gamalprojects.autosavecontactscrm.presentation.displaySourceLabel
@@ -27,6 +28,30 @@ class AppPreferencesTest {
     fun formatContactName_fallsBackToDefaultWhenBlank() {
         assertEquals("عميل 5", AppPreferences.formatContactName("", 5))
         assertEquals("عميل 9", AppPreferences.formatContactName("   ", 9))
+    }
+
+    @Test
+    fun matchesAppNamingFormat_detectsCompliantAndMismatchedNames() {
+        assertTrue(AppPreferences.matchesAppNamingFormat("عميل 1", "عميل"))
+        assertTrue(AppPreferences.matchesAppNamingFormat("  عميل   42  ", "عميل"))
+        assertTrue(AppPreferences.matchesAppNamingFormat("Client 7", "Client"))
+        assertTrue(AppPreferences.matchesAppNamingFormat("عميل جديد 10", "عميل جديد"))
+
+        assertFalse(AppPreferences.matchesAppNamingFormat("أحمد علي", "عميل"))
+        assertFalse(AppPreferences.matchesAppNamingFormat("Client 7", "عميل"))
+        assertFalse(AppPreferences.matchesAppNamingFormat("عميل", "عميل"))
+        assertFalse(AppPreferences.matchesAppNamingFormat("عميل1", "عميل"))
+        assertFalse(AppPreferences.matchesAppNamingFormat("", "عميل"))
+        assertFalse(AppPreferences.matchesAppNamingFormat(null, "عميل"))
+    }
+
+    @Test
+    fun existingContactsNamingMode_defaultsToNewOnly_andParsesRenameMismatched() {
+        assertEquals(ExistingContactsNamingMode.NEW_ONLY, ExistingContactsNamingMode.fromKey(null))
+        assertEquals(ExistingContactsNamingMode.NEW_ONLY, ExistingContactsNamingMode.fromKey(""))
+        assertEquals(ExistingContactsNamingMode.NEW_ONLY, ExistingContactsNamingMode.fromKey("new_only"))
+        assertEquals(ExistingContactsNamingMode.RENAME_MISMATCHED, ExistingContactsNamingMode.fromKey("rename_mismatched"))
+        assertEquals(ExistingContactsNamingMode.RENAME_MISMATCHED, ExistingContactsNamingMode.fromKey(" RENAME_MISMATCHED "))
     }
 
     @Test

@@ -27,7 +27,10 @@ import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import org.json.JSONArray
+import org.json.JSONObject
 
 class FlexibleLongAdapterFactory : JsonAdapter.Factory {
     override fun create(type: Type, annotations: MutableSet<out Annotation>, moshi: Moshi): JsonAdapter<*>? {
@@ -67,11 +70,12 @@ class FlexibleLongAdapterFactory : JsonAdapter.Factory {
         }
     }
 
-    private fun parseTimestampString(rawValue: String?): Long? {
-        val raw = rawValue?.trim().orEmpty()
-        if (raw.isEmpty()) return null
-        raw.toLongOrNull()?.let { return it }
-        raw.toDoubleOrNull()?.let { return it.toLong() }
+    companion object {
+        fun parseTimestampString(rawValue: String?): Long? {
+            val raw = rawValue?.trim().orEmpty()
+            if (raw.isEmpty()) return null
+            raw.toLongOrNull()?.let { return it }
+            raw.toDoubleOrNull()?.let { return it.toLong() }
 
         val normalizedFractional = raw
             .replace(Regex("\\.(\\d{3})\\d+"), ".$1")
@@ -142,7 +146,8 @@ class FlexibleLongAdapterFactory : JsonAdapter.Factory {
                 }
             }
         }
-        return null
+            return null
+        }
     }
 }
 
@@ -261,6 +266,67 @@ class NullSafeStringAdapterFactory : JsonAdapter.Factory {
         }
     }
 }
+
+class ResilientSubscriptionResponseAdapterFactory : JsonAdapter.Factory {
+    override fun create(
+        type: Type,
+        annotations: MutableSet<out Annotation>,
+        moshi: Moshi
+    ): JsonAdapter<*>? {
+        if (annotations.isNotEmpty()) return null
+        if (Types.getRawType(type) != SubscriptionApiResponse::class.java) return null
+        val delegate = moshi.nextAdapter<SubscriptionApiResponse>(this, type, annotations)
+        return object : JsonAdapter<SubscriptionApiResponse>() {
+            override fun fromJson(reader: JsonReader): SubscriptionApiResponse? {
+                return when (reader.peek()) {
+                    JsonReader.Token.NULL -> reader.nextNull<SubscriptionApiResponse?>()
+                    JsonReader.Token.BEGIN_OBJECT -> delegate.fromJson(reader)
+                    JsonReader.Token.BEGIN_ARRAY -> {
+                        var firstObj: SubscriptionApiResponse? = null
+                        reader.beginArray()
+                        while (reader.hasNext()) {
+                            if (firstObj == null && reader.peek() == JsonReader.Token.BEGIN_OBJECT) {
+                                firstObj = delegate.fromJson(reader)
+                            } else {
+                                reader.skipValue()
+                            }
+                        }
+                        reader.endArray()
+                        firstObj
+                    }
+                    JsonReader.Token.STRING -> {
+                        val s = reader.nextString().trim()
+                        when {
+                            s.isBlank() -> null
+                            s.contains('@') -> SubscriptionApiResponse(email = s)
+                            s.startsWith("USR-", ignoreCase = true) -> SubscriptionApiResponse(boundUserId = s)
+                            s.count(Char::isDigit) >= 7 -> SubscriptionApiResponse(phone = s)
+                            else -> SubscriptionApiResponse(planType = s)
+                        }
+                    }
+                    else -> {
+                        reader.skipValue()
+                        null
+                    }
+                }
+            }
+
+            override fun toJson(writer: JsonWriter, value: SubscriptionApiResponse?) {
+                delegate.toJson(writer, value)
+            }
+        }
+    }
+}
+
+data class EndpointResponseTrace(
+    val endpointKey: String,
+    val httpCode: Int,
+    val isSuccessful: Boolean,
+    val returnedKeys: List<String> = emptyList(),
+    val leafValuesByKey: Map<String, String> = emptyMap(),
+    val errorSnippet: String? = null,
+    val timestampMillis: Long = System.currentTimeMillis()
+)
 
 data class ServerEndpointConfig(
     val baseUrl: String,
@@ -510,7 +576,8 @@ data class SubscriptionUsageRequest(
     @Json(name = "account_id") val accountId: String? = null,
     @Json(name = "account_type") val accountType: String? = null,
     @Json(name = "email") val email: String? = null,
-    @Json(name = "phone") val phone: String? = null
+    @Json(name = "phone") val phone: String? = null,
+    @Json(name = "recovery_secret_hash") val recoverySecretHash: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -527,7 +594,8 @@ data class SubscriptionReviewRequest(
     @Json(name = "account_id") val accountId: String? = null,
     @Json(name = "account_type") val accountType: String? = null,
     @Json(name = "email") val email: String? = null,
-    @Json(name = "phone") val phone: String? = null
+    @Json(name = "phone") val phone: String? = null,
+    @Json(name = "recovery_secret_hash") val recoverySecretHash: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -553,7 +621,10 @@ data class ClientSyncBatchRequest(
     @Json(name = "elapsed_minutes") val elapsedMinutes: Long? = null,
     @Json(name = "elapsed_seconds") val elapsedSeconds: Long? = null,
     @Json(name = "remaining_minutes") val remainingMinutes: Long? = null,
-    @Json(name = "remaining_seconds") val remainingSeconds: Long? = null
+    @Json(name = "remaining_seconds") val remainingSeconds: Long? = null,
+    @Json(name = "subscription_started_at") val subscriptionStartedAt: Long? = null,
+    @Json(name = "subscription_expires_at") val subscriptionExpiresAt: Long? = null,
+    @Json(name = "recovery_secret_hash") val recoverySecretHash: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -636,16 +707,34 @@ data class SubscriptionApiResponse(
     @Json(name = "remainingSeconds") val remainingSecondsCamel: Long? = null,
     @Json(name = "expires_in_seconds") val expiresInSeconds: Long? = null,
     @Json(name = "expiresInSeconds") val expiresInSecondsCamel: Long? = null,
+    @Json(name = "left_seconds") val leftSeconds: Long? = null,
+    @Json(name = "leftSeconds") val leftSecondsCamel: Long? = null,
     @Json(name = "remaining_minutes") val remainingMinutes: Long? = null,
     @Json(name = "remainingMinutes") val remainingMinutesCamel: Long? = null,
     @Json(name = "expires_in_minutes") val expiresInMinutes: Long? = null,
     @Json(name = "expiresInMinutes") val expiresInMinutesCamel: Long? = null,
+    @Json(name = "left_minutes") val leftMinutes: Long? = null,
+    @Json(name = "leftMinutes") val leftMinutesCamel: Long? = null,
+    @Json(name = "remaining_hours") val remainingHours: Long? = null,
+    @Json(name = "remainingHours") val remainingHoursCamel: Long? = null,
     @Json(name = "remaining_days") val remainingDays: Int? = null,
     @Json(name = "remainingDays") val remainingDaysCamel: Int? = null,
     @Json(name = "expires_in_days") val expiresInDays: Int? = null,
     @Json(name = "expiresInDays") val expiresInDaysCamel: Int? = null,
     @Json(name = "elapsed_minutes") val elapsedMinutes: Long? = null,
+    @Json(name = "elapsedMinutes") val elapsedMinutesCamel: Long? = null,
+    @Json(name = "consumed_minutes") val consumedMinutes: Long? = null,
+    @Json(name = "consumedMinutes") val consumedMinutesCamel: Long? = null,
+    @Json(name = "elapsed_hours") val elapsedHours: Long? = null,
+    @Json(name = "elapsedHours") val elapsedHoursCamel: Long? = null,
     @Json(name = "elapsed_seconds") val elapsedSeconds: Long? = null,
+    @Json(name = "elapsedSeconds") val elapsedSecondsCamel: Long? = null,
+    @Json(name = "consumed_seconds") val consumedSeconds: Long? = null,
+    @Json(name = "consumedSeconds") val consumedSecondsCamel: Long? = null,
+    @Json(name = "elapsed_ms") val elapsedMillis: Long? = null,
+    @Json(name = "elapsedMillis") val elapsedMillisCamel: Long? = null,
+    @Json(name = "used_minutes") val usedMinutes: Long? = null,
+    @Json(name = "usedMinutes") val usedMinutesCamel: Long? = null,
     @Json(name = "is_lifetime") val isLifetime: Boolean = false,
     @Json(name = "max_contacts") val maxContacts: Int? = null,
     @Json(name = "used_contacts") val usedContacts: Int = 0,
@@ -656,36 +745,86 @@ data class SubscriptionApiResponse(
     @Json(name = "activated_at") val activatedAt: Long? = null,
     @Json(name = "activatedAt") val activatedAtCamel: Long? = null,
     @Json(name = "started_at") val startedAt: Long? = null,
+    @Json(name = "startedAt") val startedAtCamel: Long? = null,
     @Json(name = "start_date") val startDate: Long? = null,
+    @Json(name = "startDate") val startDateCamel: Long? = null,
     @Json(name = "subscription_started_at") val subscriptionStartedAt: Long? = null,
+    @Json(name = "subscriptionStartedAt") val subscriptionStartedAtCamel: Long? = null,
+    @Json(name = "subscription_start") val subscriptionStart: Long? = null,
+    @Json(name = "subscriptionStart") val subscriptionStartCamel: Long? = null,
+    @Json(name = "activated_date") val activatedDate: Long? = null,
+    @Json(name = "activatedDate") val activatedDateCamel: Long? = null,
+    @Json(name = "activation_date") val activationDate: Long? = null,
+    @Json(name = "activationDate") val activationDateCamel: Long? = null,
+    @Json(name = "used_at") val usedAt: Long? = null,
+    @Json(name = "usedAt") val usedAtCamel: Long? = null,
+    @Json(name = "redeemed_at") val redeemedAt: Long? = null,
+    @Json(name = "redeemedAt") val redeemedAtCamel: Long? = null,
     @Json(name = "expires_at") val expiresAt: Long? = null,
     @Json(name = "end_date") val endDate: Long? = null,
     @Json(name = "expiresAt") val expiresAtCamel: Long? = null,
     @Json(name = "endDate") val endDateCamel: Long? = null,
+    @Json(name = "expire_at") val expireAt: Long? = null,
+    @Json(name = "expireAt") val expireAtCamel: Long? = null,
+    @Json(name = "expiry_at") val expiryAt: Long? = null,
+    @Json(name = "expiryAt") val expiryAtCamel: Long? = null,
     @Json(name = "expiry_date") val expiryDate: Long? = null,
     @Json(name = "expiration_date") val expirationDate: Long? = null,
     @Json(name = "expired_at") val expiredAt: Long? = null,
     @Json(name = "valid_until") val validUntil: Long? = null,
     @Json(name = "subscription_expires_at") val subscriptionExpiresAt: Long? = null,
+    @Json(name = "subscriptionExpiresAt") val subscriptionExpiresAtCamel: Long? = null,
+    @Json(name = "subscription_end") val subscriptionEnd: Long? = null,
+    @Json(name = "subscriptionEnd") val subscriptionEndCamel: Long? = null,
     @Json(name = "subscription_end_date") val subscriptionEndDate: Long? = null,
     @Json(name = "bound_user_id") val boundUserId: String? = null,
+    @Json(name = "boundUserId") val boundUserIdCamel: String? = null,
     @Json(name = "bound_ip") val boundIp: String? = null,
     @Json(name = "device_id") val deviceId: String? = null,
     @Json(name = "enforce_ip_lock") val enforceIpLock: Boolean? = null,
     @Json(name = "prevent_duplicate_per_device") val preventDuplicatePerDevice: Boolean? = null,
     @Json(name = "account_id") val accountId: String? = null,
     @Json(name = "bound_account_id") val boundAccountId: String? = null,
+    @Json(name = "boundAccountId") val boundAccountIdCamel: String? = null,
     @Json(name = "accountId") val accountIdCamel: String? = null,
     @Json(name = "account_type") val accountType: String? = null,
+    @Json(name = "accountType") val accountTypeCamel: String? = null,
     @Json(name = "account_status") val accountStatus: String? = null,
+    @Json(name = "accountStatus") val accountStatusCamel: String? = null,
     @Json(name = "recovery_secret_hash") val recoverySecretHash: String? = null,
     @Json(name = "recoverySecretHash") val recoverySecretHashCamel: String? = null,
+    @Json(name = "recovery_hash") val recoveryHash: String? = null,
+    @Json(name = "recoveryHash") val recoveryHashCamel: String? = null,
+    @Json(name = "recovery_key_hash") val recoveryKeyHash: String? = null,
+    @Json(name = "recoveryKeyHash") val recoveryKeyHashCamel: String? = null,
+    @Json(name = "secret_hash") val secretHash: String? = null,
+    @Json(name = "secretHash") val secretHashCamel: String? = null,
     @Json(name = "email") val email: String? = null,
     @Json(name = "registered_email") val registeredEmail: String? = null,
     @Json(name = "user_email") val userEmail: String? = null,
+    @Json(name = "userEmail") val userEmailCamel: String? = null,
+    @Json(name = "bound_email") val boundEmail: String? = null,
+    @Json(name = "boundEmail") val boundEmailCamel: String? = null,
+    @Json(name = "account_email") val accountEmail: String? = null,
+    @Json(name = "accountEmail") val accountEmailCamel: String? = null,
+    @Json(name = "contact_email") val contactEmail: String? = null,
+    @Json(name = "contactEmail") val contactEmailCamel: String? = null,
+    @Json(name = "email_address") val emailAddress: String? = null,
+    @Json(name = "emailAddress") val emailAddressCamel: String? = null,
     @Json(name = "phone") val phone: String? = null,
     @Json(name = "registered_phone") val registeredPhone: String? = null,
     @Json(name = "user_phone") val userPhone: String? = null,
+    @Json(name = "userPhone") val userPhoneCamel: String? = null,
+    @Json(name = "bound_phone") val boundPhone: String? = null,
+    @Json(name = "boundPhone") val boundPhoneCamel: String? = null,
+    @Json(name = "account_phone") val accountPhone: String? = null,
+    @Json(name = "accountPhone") val accountPhoneCamel: String? = null,
+    @Json(name = "phone_number") val phoneNumber: String? = null,
+    @Json(name = "phoneNumber") val phoneNumberCamel: String? = null,
+    @Json(name = "mobile") val mobile: String? = null,
+    @Json(name = "whatsapp") val whatsapp: String? = null,
+    @Json(name = "contact_phone") val contactPhone: String? = null,
+    @Json(name = "contactPhone") val contactPhoneCamel: String? = null,
     @Json(name = "account_exists") val accountExists: Boolean? = null,
     @Json(name = "accountExists") val accountExistsCamel: Boolean? = null,
     @Json(name = "account_found") val accountFound: Boolean? = null,
@@ -706,14 +845,45 @@ data class SubscriptionApiResponse(
     @Json(name = "data") val data: SubscriptionApiResponse? = null,
     @Json(name = "subscription") val subscription: SubscriptionApiResponse? = null,
     @Json(name = "account") val account: SubscriptionApiResponse? = null,
-    @Json(name = "user") val user: SubscriptionApiResponse? = null
+    @Json(name = "user") val user: SubscriptionApiResponse? = null,
+    @Json(name = "profile") val profile: SubscriptionApiResponse? = null,
+    @Json(name = "user_profile") val userProfile: SubscriptionApiResponse? = null,
+    @Json(name = "userProfile") val userProfileCamel: SubscriptionApiResponse? = null,
+    @Json(name = "result") val result: SubscriptionApiResponse? = null,
+    @Json(name = "record") val record: SubscriptionApiResponse? = null,
+    @Json(name = "details") val details: SubscriptionApiResponse? = null,
+    @Json(name = "payload") val payload: SubscriptionApiResponse? = null,
+    @Json(name = "client") val client: SubscriptionApiResponse? = null,
+    @Json(name = "device") val device: SubscriptionApiResponse? = null,
+    @Json(name = "member") val member: SubscriptionApiResponse? = null,
+    @Json(name = "code_info") val codeInfo: SubscriptionApiResponse? = null,
+    @Json(name = "codeInfo") val codeInfoCamel: SubscriptionApiResponse? = null,
+    @Json(name = "subscription_data") val subscriptionData: SubscriptionApiResponse? = null,
+    @Json(name = "subscriptionData") val subscriptionDataCamel: SubscriptionApiResponse? = null,
+    @Json(name = "usage") val usage: SubscriptionApiResponse? = null,
+    @Json(name = "timing") val timing: SubscriptionApiResponse? = null,
+    @Json(name = "telemetry") val telemetry: SubscriptionApiResponse? = null,
+    @Json(name = "stats") val stats: SubscriptionApiResponse? = null,
+    @Json(name = "session") val session: SubscriptionApiResponse? = null,
+    @Json(name = "subscription_info") val subscriptionInfo: SubscriptionApiResponse? = null,
+    @Json(name = "subscriptionInfo") val subscriptionInfoCamel: SubscriptionApiResponse? = null,
+    @Json(name = "user_device_profile") val userDeviceProfile: SubscriptionApiResponse? = null,
+    @Json(name = "userDeviceProfile") val userDeviceProfileCamel: SubscriptionApiResponse? = null,
+    @Json(name = "meta") val meta: SubscriptionApiResponse? = null
 ) {
     fun unwrapped(): SubscriptionApiResponse {
-        val nested = listOfNotNull(subscription, data, account, user)
+        val nested = listOfNotNull(
+            subscription, data, account, user, profile, userProfile, userProfileCamel,
+            result, record, details, payload, client, device, member,
+            codeInfo, codeInfoCamel, subscriptionData, subscriptionDataCamel,
+            usage, timing, telemetry, stats, session, subscriptionInfo, subscriptionInfoCamel,
+            userDeviceProfile, userDeviceProfileCamel, meta
+        )
         if (nested.isEmpty()) return this
         var merged = this
         for (n in nested) {
             val child = n.unwrapped()
+            val mergedRemMillis = merged.resolvedRemainingMillis() ?: child.resolvedRemainingMillis()
             merged = merged.copy(
                 valid = merged.valid || child.valid,
                 isSubscribed = merged.isSubscribed || child.isSubscribed,
@@ -742,9 +912,16 @@ data class SubscriptionApiResponse(
                 annual = merged.annual ?: child.annual,
                 isYearly = merged.isYearly ?: child.isYearly,
                 yearly = merged.yearly ?: child.yearly,
-                remainingSeconds = merged.remainingSeconds ?: child.remainingSeconds,
-                remainingMinutes = merged.remainingMinutes ?: child.remainingMinutes,
-                remainingDays = merged.remainingDays ?: child.remainingDays,
+                remainingSeconds = merged.remainingSeconds
+                    ?: child.remainingSeconds
+                    ?: mergedRemMillis?.let { it / 1000L },
+                remainingMinutes = merged.remainingMinutes ?: merged.remainingMinutesCamel
+                    ?: child.remainingMinutes ?: child.remainingMinutesCamel,
+                remainingDays = merged.remainingDays ?: merged.remainingDaysCamel
+                    ?: child.remainingDays ?: child.remainingDaysCamel,
+                elapsedMinutes = merged.resolvedElapsedMinutes() ?: child.resolvedElapsedMinutes(),
+                elapsedSeconds = merged.resolvedElapsedSeconds() ?: child.resolvedElapsedSeconds(),
+                elapsedMillis = merged.resolvedElapsedMillis() ?: child.resolvedElapsedMillis(),
                 isLifetime = merged.isLifetime || child.isLifetime,
                 maxContacts = merged.maxContacts?.takeIf { it > 0 } ?: child.maxContacts?.takeIf { it > 0 },
                 usedContacts = maxOf(merged.usedContacts, child.usedContacts),
@@ -754,15 +931,19 @@ data class SubscriptionApiResponse(
                 freeTierExhausted = merged.freeTierExhausted || child.freeTierExhausted,
                 activatedAt = merged.resolvedActivatedAt() ?: child.resolvedActivatedAt(),
                 expiresAt = merged.resolvedExpiresAt() ?: child.resolvedExpiresAt(),
-                boundUserId = merged.boundUserId?.takeIf { it.isNotBlank() } ?: child.boundUserId,
+                boundUserId = (merged.boundUserId ?: merged.boundUserIdCamel)?.takeIf { it.isNotBlank() }
+                    ?: (child.boundUserId ?: child.boundUserIdCamel)?.takeIf { it.isNotBlank() },
                 boundIp = merged.boundIp?.takeIf { it.isNotBlank() } ?: child.boundIp,
                 deviceId = merged.deviceId?.takeIf { it.isNotBlank() } ?: child.deviceId,
                 enforceIpLock = merged.enforceIpLock ?: child.enforceIpLock,
                 preventDuplicatePerDevice = merged.preventDuplicatePerDevice ?: child.preventDuplicatePerDevice,
                 accountId = merged.resolvedAccountId() ?: child.resolvedAccountId(),
-                boundAccountId = merged.boundAccountId?.takeIf { it.isNotBlank() } ?: child.boundAccountId,
-                accountType = merged.accountType?.takeIf { it.isNotBlank() } ?: child.accountType,
-                accountStatus = merged.accountStatus?.takeIf { it.isNotBlank() } ?: child.accountStatus,
+                boundAccountId = (merged.boundAccountId ?: merged.boundAccountIdCamel)?.takeIf { it.isNotBlank() }
+                    ?: (child.boundAccountId ?: child.boundAccountIdCamel)?.takeIf { it.isNotBlank() },
+                accountType = (merged.accountType ?: merged.accountTypeCamel)?.takeIf { it.isNotBlank() }
+                    ?: (child.accountType ?: child.accountTypeCamel)?.takeIf { it.isNotBlank() },
+                accountStatus = (merged.accountStatus ?: merged.accountStatusCamel)?.takeIf { it.isNotBlank() }
+                    ?: (child.accountStatus ?: child.accountStatusCamel)?.takeIf { it.isNotBlank() },
                 recoverySecretHash = merged.resolvedRecoverySecretHash() ?: child.resolvedRecoverySecretHash(),
                 email = merged.resolvedEmail() ?: child.resolvedEmail(),
                 phone = merged.resolvedPhone() ?: child.resolvedPhone(),
@@ -773,7 +954,31 @@ data class SubscriptionApiResponse(
                 data = null,
                 subscription = null,
                 account = null,
-                user = null
+                user = null,
+                profile = null,
+                userProfile = null,
+                userProfileCamel = null,
+                result = null,
+                record = null,
+                details = null,
+                payload = null,
+                client = null,
+                device = null,
+                member = null,
+                codeInfo = null,
+                codeInfoCamel = null,
+                subscriptionData = null,
+                subscriptionDataCamel = null,
+                usage = null,
+                timing = null,
+                telemetry = null,
+                stats = null,
+                session = null,
+                subscriptionInfo = null,
+                subscriptionInfoCamel = null,
+                userDeviceProfile = null,
+                userDeviceProfileCamel = null,
+                meta = null
             )
         }
         return merged
@@ -790,18 +995,65 @@ data class SubscriptionApiResponse(
     fun resolvedActivatedAt(): Long? = activatedAt
         ?: activatedAtCamel
         ?: startedAt
+        ?: startedAtCamel
         ?: startDate
+        ?: startDateCamel
         ?: subscriptionStartedAt
+        ?: subscriptionStartedAtCamel
+        ?: subscriptionStart
+        ?: subscriptionStartCamel
+        ?: activatedDate
+        ?: activatedDateCamel
+        ?: activationDate
+        ?: activationDateCamel
+        ?: usedAt
+        ?: usedAtCamel
+        ?: redeemedAt
+        ?: redeemedAtCamel
+
+    fun resolvedElapsedMinutes(): Long? = elapsedMinutes
+        ?: elapsedMinutesCamel
+        ?: consumedMinutes
+        ?: consumedMinutesCamel
+        ?: usedMinutes
+        ?: usedMinutesCamel
+        ?: (elapsedHours ?: elapsedHoursCamel)?.let { it * 60L }
+        ?: resolvedElapsedSeconds()?.let { it / 60L }
+
+    fun resolvedElapsedSeconds(): Long? = elapsedSeconds
+        ?: elapsedSecondsCamel
+        ?: consumedSeconds
+        ?: consumedSecondsCamel
+        ?: (elapsedMillis ?: elapsedMillisCamel)?.let { it / 1000L }
+
+    fun resolvedElapsedMillis(): Long? {
+        val ms = elapsedMillis ?: elapsedMillisCamel
+        if (ms != null && ms >= 0L) return ms
+        val secs = elapsedSeconds ?: elapsedSecondsCamel ?: consumedSeconds ?: consumedSecondsCamel
+        if (secs != null && secs >= 0L) return secs * 1000L
+        val mins = elapsedMinutes ?: elapsedMinutesCamel ?: consumedMinutes ?: consumedMinutesCamel ?: usedMinutes ?: usedMinutesCamel
+        if (mins != null && mins >= 0L) return mins * 60_000L
+        val hrs = elapsedHours ?: elapsedHoursCamel
+        if (hrs != null && hrs >= 0L) return hrs * 3_600_000L
+        return null
+    }
 
     fun resolvedExpiresAt(): Long? = expiresAt
         ?: endDate
         ?: expiresAtCamel
         ?: endDateCamel
+        ?: expireAt
+        ?: expireAtCamel
+        ?: expiryAt
+        ?: expiryAtCamel
         ?: expiryDate
         ?: expirationDate
         ?: expiredAt
         ?: validUntil
         ?: subscriptionExpiresAt
+        ?: subscriptionExpiresAtCamel
+        ?: subscriptionEnd
+        ?: subscriptionEndCamel
         ?: subscriptionEndDate
 
     fun resolvedPlanLabel(): String = listOfNotNull(
@@ -818,18 +1070,71 @@ data class SubscriptionApiResponse(
 
     fun resolvedAccountId(): String? = accountId?.trim()?.takeIf { it.isNotBlank() }
         ?: boundAccountId?.trim()?.takeIf { it.isNotBlank() }
+        ?: boundAccountIdCamel?.trim()?.takeIf { it.isNotBlank() }
         ?: accountIdCamel?.trim()?.takeIf { it.isNotBlank() }
 
-    fun resolvedRecoverySecretHash(): String? = recoverySecretHash?.trim()?.takeIf { it.isNotBlank() }
-        ?: recoverySecretHashCamel?.trim()?.takeIf { it.isNotBlank() }
+    fun resolvedRecoverySecretHash(): String? = listOfNotNull(
+        recoverySecretHash,
+        recoverySecretHashCamel,
+        recoveryHash,
+        recoveryHashCamel,
+        recoveryKeyHash,
+        recoveryKeyHashCamel,
+        secretHash,
+        secretHashCamel
+    ).firstNotNullOfOrNull {
+        gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants.sanitizeRecoverySecretHash(it)
+    }
 
-    fun resolvedEmail(): String? = listOfNotNull(email, registeredEmail, userEmail)
-        .map { it.trim().lowercase(Locale.US) }
+    fun resolvedEmail(): String? = listOfNotNull(
+        email,
+        registeredEmail,
+        userEmail,
+        userEmailCamel,
+        boundEmail,
+        boundEmailCamel,
+        accountEmail,
+        accountEmailCamel,
+        contactEmail,
+        contactEmailCamel,
+        emailAddress,
+        emailAddressCamel
+    ).map { it.trim().lowercase(Locale.US) }
         .firstOrNull { it.contains('@') }
 
-    fun resolvedPhone(): String? = listOfNotNull(phone, registeredPhone, userPhone)
-        .map { it.trim() }
+    fun resolvedPhone(): String? = listOfNotNull(
+        phone,
+        registeredPhone,
+        userPhone,
+        userPhoneCamel,
+        boundPhone,
+        boundPhoneCamel,
+        accountPhone,
+        accountPhoneCamel,
+        phoneNumber,
+        phoneNumberCamel,
+        mobile,
+        whatsapp,
+        contactPhone,
+        contactPhoneCamel
+    ).map { it.trim() }
         .firstOrNull { it.any(Char::isDigit) }
+
+    fun resolveServerAccountIdentity(): gamalsolutions.gamalprojects.autosavecontactscrm.managers.NormalizedAccountIdentity? {
+        val srvEmail = resolvedEmail()
+        val srvPhone = resolvedPhone()
+        val srvRawAcct = resolvedAccountId()
+            ?.takeIf { !it.equals("pending", ignoreCase = true) && !it.startsWith("USR-", ignoreCase = true) }
+        val rawCombined = when {
+            srvEmail != null && srvPhone != null -> "$srvEmail|$srvPhone"
+            srvEmail != null -> srvEmail
+            srvPhone != null -> srvPhone
+            srvRawAcct != null -> srvRawAcct
+            else -> return null
+        }
+        return gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants
+            .parseAndNormalizeAccount(rawCombined)
+    }
 
     fun resolvedErrorMessage(): String = listOfNotNull(
         message.takeIf { it.isNotBlank() },
@@ -1135,10 +1440,16 @@ data class SubscriptionApiResponse(
     }
 
     fun resolvedRemainingMillis(): Long? {
-        val secs = remainingSeconds ?: remainingSecondsCamel ?: expiresInSeconds ?: expiresInSecondsCamel
+        val secs = remainingSeconds ?: remainingSecondsCamel
+            ?: expiresInSeconds ?: expiresInSecondsCamel
+            ?: leftSeconds ?: leftSecondsCamel
         if (secs != null && secs > 0L) return secs * 1000L
-        val remMins = remainingMinutes ?: remainingMinutesCamel ?: expiresInMinutes ?: expiresInMinutesCamel
+        val remMins = remainingMinutes ?: remainingMinutesCamel
+            ?: expiresInMinutes ?: expiresInMinutesCamel
+            ?: leftMinutes ?: leftMinutesCamel
         if (remMins != null && remMins > 0L) return remMins * 60_000L
+        val remHours = remainingHours ?: remainingHoursCamel
+        if (remHours != null && remHours > 0L) return remHours * 3_600_000L
         val remDays = remainingDays ?: remainingDaysCamel ?: expiresInDays ?: expiresInDaysCamel
         if (remDays != null && remDays > 0) return remDays * 86_400_000L
         return null
@@ -1167,6 +1478,102 @@ data class SubscriptionApiResponse(
             }
         }
     }
+}
+
+@JsonClass(generateAdapter = true)
+data class RecoverIdentityRequest(
+    @Json(name = "email") val email: String? = null,
+    @Json(name = "phone") val phone: String? = null,
+    @Json(name = "current_user_id") val currentUserId: String,
+    @Json(name = "android_id") val androidId: String? = null,
+    @Json(name = "install_uuid") val installUuid: String? = null,
+    @Json(name = "device_model") val deviceModel: String? = null,
+    @Json(name = "os_version") val osVersion: String? = null,
+    @Json(name = "public_ip") val publicIp: String? = null,
+    @Json(name = "local_ip") val localIp: String? = null,
+    @Json(name = "network_type") val networkType: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class RecoverIdentityResponse(
+    @Json(name = "found") val found: Boolean = false,
+    @Json(name = "message") val message: String = "",
+    @Json(name = "old_user_id") val oldUserId: String? = null,
+    @Json(name = "account_id") val accountId: String? = null,
+    @Json(name = "account_type") val accountType: String? = null,
+    @Json(name = "account_status") val accountStatus: String? = null,
+    @Json(name = "plan_label") val planLabel: String? = null,
+    @Json(name = "subscription_expires_at") val subscriptionExpiresAt: Long? = null,
+    @Json(name = "remaining_minutes") val remainingMinutes: Long? = null,
+    @Json(name = "device_model") val deviceModel: String? = null,
+    @Json(name = "user_fullname") val userFullname: String? = null,
+    @Json(name = "bound_email") val boundEmail: String? = null,
+    @Json(name = "bound_phone") val boundPhone: String? = null,
+    @Json(name = "restore_count") val restoreCount: Int? = null,
+    @Json(name = "confirm_token") val confirmToken: String? = null,
+    @Json(name = "confirm_expires_at") val confirmExpiresAt: Long? = null,
+    @Json(name = "recovery_secret_hash") val recoverySecretHash: String? = null,
+    @Json(name = "recoverySecretHash") val recoverySecretHashCamel: String? = null,
+    @Json(name = "recovery_hash") val recoveryHash: String? = null,
+    @Json(name = "recoveryHash") val recoveryHashCamel: String? = null,
+    @Json(name = "recovery_code_hash") val recoveryCodeHash: String? = null,
+    @Json(name = "has_recovery_code") val hasRecoveryCode: Boolean? = null,
+    @Json(name = "has_recovery_secret") val hasRecoverySecret: Boolean? = null,
+    @Json(name = "recovery_configured") val recoveryConfigured: Boolean? = null
+) {
+    fun resolvedRecoverySecretHash(): String? = listOf(
+        recoverySecretHash,
+        recoverySecretHashCamel,
+        recoveryHash,
+        recoveryHashCamel,
+        recoveryCodeHash
+    ).firstNotNullOfOrNull { it?.trim()?.takeIf { s -> s.isNotBlank() } }
+
+    fun resolvedHasRecoveryCode(): Boolean? =
+        hasRecoveryCode ?: hasRecoverySecret ?: recoveryConfigured
+}
+
+@JsonClass(generateAdapter = true)
+data class ConfirmRecoverIdentityRequest(
+    @Json(name = "confirm_token") val confirmToken: String,
+    @Json(name = "current_user_id") val currentUserId: String,
+    @Json(name = "recovery_secret_hash") val recoverySecretHash: String? = null,
+    @Json(name = "android_id") val androidId: String? = null,
+    @Json(name = "install_uuid") val installUuid: String? = null,
+    @Json(name = "device_model") val deviceModel: String? = null,
+    @Json(name = "os_version") val osVersion: String? = null,
+    @Json(name = "public_ip") val publicIp: String? = null,
+    @Json(name = "local_ip") val localIp: String? = null,
+    @Json(name = "network_type") val networkType: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class ConfirmRecoverIdentityResponse(
+    @Json(name = "success") val success: Boolean = false,
+    @Json(name = "message") val message: String = "",
+    @Json(name = "old_user_id") val oldUserId: String? = null,
+    @Json(name = "current_user_id") val currentUserId: String? = null,
+    @Json(name = "account_id") val accountId: String? = null,
+    @Json(name = "account_status") val accountStatus: String? = null,
+    @Json(name = "subscription_expires_at") val subscriptionExpiresAt: Long? = null,
+    @Json(name = "remaining_minutes") val remainingMinutes: Long? = null,
+    @Json(name = "plan_label") val planLabel: String? = null,
+    @Json(name = "synced") val synced: Boolean = false,
+    @Json(name = "recovery_verified") val recoveryVerified: Boolean? = null,
+    @Json(name = "recoveryVerified") val recoveryVerifiedCamel: Boolean? = null,
+    @Json(name = "verified") val verified: Boolean? = null,
+    @Json(name = "recovery_secret_hash") val recoverySecretHash: String? = null,
+    @Json(name = "recoverySecretHash") val recoverySecretHashCamel: String? = null,
+    @Json(name = "recovery_hash") val recoveryHash: String? = null
+) {
+    fun resolvedRecoveryVerified(): Boolean? =
+        recoveryVerified ?: recoveryVerifiedCamel ?: verified
+
+    fun resolvedRecoverySecretHash(): String? = listOf(
+        recoverySecretHash,
+        recoverySecretHashCamel,
+        recoveryHash
+    ).firstNotNullOfOrNull { it?.trim()?.takeIf { s -> s.isNotBlank() } }
 }
 
 interface SubscriptionApiService {
@@ -1213,12 +1620,79 @@ interface SubscriptionApiService {
         @Body request: ClientSyncBatchRequest
     ): Response<SubscriptionApiResponse>
 
+    @POST("api/subscription/recover-identity")
+    suspend fun recoverIdentity(
+        @Header("Authorization") authorization: String?,
+        @Header("X-API-Key") apiKey: String?,
+        @Body request: RecoverIdentityRequest
+    ): Response<RecoverIdentityResponse>
+
+    @POST("api/subscription/recover-identity/confirm")
+    suspend fun confirmRecoverIdentity(
+        @Header("Authorization") authorization: String?,
+        @Header("X-API-Key") apiKey: String?,
+        @Body request: ConfirmRecoverIdentityRequest
+    ): Response<ConfirmRecoverIdentityResponse>
+
     companion object {
         @Volatile
         private var cachedKey: String? = null
 
         @Volatile
         private var cachedService: SubscriptionApiService? = null
+
+        private val recentEndpointTraces = ConcurrentHashMap<String, EndpointResponseTrace>()
+
+        fun getRecentEndpointTraces(): Map<String, EndpointResponseTrace> = recentEndpointTraces.toMap()
+
+        fun clearEndpointTraces() {
+            recentEndpointTraces.clear()
+        }
+
+        private fun collectJsonKeysAndLeaves(
+            rawBody: String,
+            keysOut: MutableList<String>,
+            leavesOut: MutableMap<String, String>
+        ) {
+            val trimmed = rawBody.trim()
+            if (trimmed.isBlank()) return
+            fun walk(prefix: String, value: Any?) {
+                when (value) {
+                    is JSONObject -> {
+                        val iter = value.keys()
+                        while (iter.hasNext()) {
+                            val k = iter.next()
+                            val child = value.opt(k)
+                            val path = if (prefix.isEmpty()) k else "$prefix.$k"
+                            if (child != null && child != JSONObject.NULL) {
+                                if (child !is JSONObject && child !is JSONArray) {
+                                    keysOut.add(path)
+                                    val vStr = child.toString().trim()
+                                    if (vStr.isNotBlank() && keysOut.size <= 80) {
+                                        leavesOut.putIfAbsent(k.lowercase(Locale.US), vStr)
+                                        leavesOut.putIfAbsent(path.lowercase(Locale.US), vStr)
+                                    }
+                                } else {
+                                    walk(path, child)
+                                }
+                            }
+                        }
+                    }
+                    is JSONArray -> {
+                        if (value.length() > 0) {
+                            walk(prefix, value.opt(0))
+                        }
+                    }
+                }
+            }
+            try {
+                when {
+                    trimmed.startsWith("{") -> walk("", JSONObject(trimmed))
+                    trimmed.startsWith("[") -> walk("", JSONArray(trimmed))
+                }
+            } catch (_: Throwable) {
+            }
+        }
 
         fun extractApiKey(databaseUrl: String): String? {
             return ServerEndpointConfig.parse(databaseUrl)?.authToken
@@ -1240,8 +1714,8 @@ interface SubscriptionApiService {
             val endpoint = ServerEndpointConfig.parse(trimmed) ?: return null
 
             return try {
-                // Inject extracted server token on every request (headers + original query param if present)
-                val authInterceptor = Interceptor { chain ->
+                // Inject extracted server token on every request and capture response metadata trace
+                val authAndTraceInterceptor = Interceptor { chain ->
                     val original = chain.request()
                     val builder = original.newBuilder()
 
@@ -1265,7 +1739,28 @@ interface SubscriptionApiService {
                         }
                     }
 
-                    chain.proceed(builder.build())
+                    val response = chain.proceed(builder.build())
+                    val endpointKey = original.url.encodedPath.trimEnd('/').substringAfterLast('/')
+                    if (endpointKey in setOf("connect", "verify", "activate", "usage", "sync")) {
+                        val peekText = try {
+                            response.peekBody(32_768L).string()
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        val keys = mutableListOf<String>()
+                        val leaves = mutableMapOf<String, String>()
+                        collectJsonKeysAndLeaves(peekText, keys, leaves)
+                        recentEndpointTraces[endpointKey] = EndpointResponseTrace(
+                            endpointKey = endpointKey,
+                            httpCode = response.code,
+                            isSuccessful = response.isSuccessful,
+                            returnedKeys = keys.distinct().take(40),
+                            leafValuesByKey = leaves,
+                            errorSnippet = if (!response.isSuccessful) peekText.trim().take(180) else null,
+                            timestampMillis = System.currentTimeMillis()
+                        )
+                    }
+                    response
                 }
 
                 // Generous timeouts to support Render cold-start wakeups without blocking UI
@@ -1274,10 +1769,11 @@ interface SubscriptionApiService {
                     .readTimeout(30, TimeUnit.SECONDS)
                     .writeTimeout(30, TimeUnit.SECONDS)
                     .callTimeout(45, TimeUnit.SECONDS)
-                    .addInterceptor(authInterceptor)
+                    .addInterceptor(authAndTraceInterceptor)
                     .build()
 
                 val moshi = Moshi.Builder()
+                    .add(ResilientSubscriptionResponseAdapterFactory())
                     .add(NullSafeStringAdapterFactory())
                     .add(FlexibleIntAdapterFactory())
                     .add(FlexibleBooleanAdapterFactory())

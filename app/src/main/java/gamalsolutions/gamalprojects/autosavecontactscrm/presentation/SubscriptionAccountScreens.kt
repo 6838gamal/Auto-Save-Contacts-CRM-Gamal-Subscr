@@ -21,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.FactCheck
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -46,6 +47,8 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.database.SubscriptionAud
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ReactivationResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RestoreAccountResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.StorageCheckState
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.StorageIntegrityReport
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -343,6 +346,7 @@ fun ExistingAccountMigrationDialog(
 fun SubscriptionDetailsScreen(
     subscriptionViewModel: SubscriptionViewModel,
     onOpenRecovery: () -> Unit,
+    onOpenIdentityRecovery: (() -> Unit)? = null,
     onNavigateBack: () -> Unit
 ) {
     BackHandler { onNavigateBack() }
@@ -353,6 +357,8 @@ fun SubscriptionDetailsScreen(
     val freeState by subscriptionViewModel.freeAccessState.collectAsStateWithLifecycle()
     val auditLogs by subscriptionViewModel.auditHistory.collectAsStateWithLifecycle()
     val nowMillis by subscriptionViewModel.nowMillis.collectAsStateWithLifecycle()
+    val isCheckingStorage by subscriptionViewModel.isCheckingStorageIntegrity.collectAsStateWithLifecycle()
+    val storageReport by subscriptionViewModel.storageIntegrityReport.collectAsStateWithLifecycle()
 
     val dateFormatter = remember(appLanguage) {
         SimpleDateFormat(
@@ -533,7 +539,69 @@ fun SubscriptionDetailsScreen(
                             Text(tr("نسخ احتياطي DB", "Backup DB"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedButton(
+                        onClick = { subscriptionViewModel.verifyStorageIntegrity() },
+                        enabled = !isCheckingStorage,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("details_verify_storage_button")
+                    ) {
+                        if (isCheckingStorage) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = tr("جاري فحص سلامة التخزين...", "Verifying Storage..."),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        } else {
+                            Icon(Icons.AutoMirrored.Filled.FactCheck, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = tr("التحقق من سلامة التخزين (محلي + الخادم)", "Verify Storage Integrity (Local + Server)"),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    if (onOpenIdentityRecovery != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = onOpenIdentityRecovery,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("details_open_identity_recovery_button")
+                        ) {
+                            Icon(Icons.Filled.ManageAccounts, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = tr("استعادة الهوية بعد الفورمات", "Recover Identity After Format"),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
+            }
+        }
+
+        storageReport?.let { report ->
+            item {
+                StorageIntegrityReportCard(
+                    report = report,
+                    dateFormatter = dateFormatter
+                )
             }
         }
 
@@ -588,6 +656,127 @@ private fun DetailRow(label: String, value: String, monospace: Boolean = false) 
             fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
             textAlign = TextAlign.End
         )
+    }
+}
+
+@Composable
+private fun StorageIntegrityReportCard(
+    report: StorageIntegrityReport,
+    dateFormatter: SimpleDateFormat
+) {
+    val headerColor = when {
+        !report.overallHealthy -> Color(0xFFEF4444)
+        report.items.any { it.state == StorageCheckState.WARNING } -> Color(0xFFF59E0B)
+        else -> Color(0xFF10B981)
+    }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(18.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, headerColor.copy(alpha = 0.4f), RoundedCornerShape(18.dp))
+            .testTag("storage_integrity_report_card")
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = if (report.overallHealthy) Icons.Filled.VerifiedUser else Icons.Filled.ErrorOutline,
+                        contentDescription = null,
+                        tint = headerColor,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = tr("تقرير فحص سلامة التخزين", "Storage Integrity Report"),
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 15.sp
+                    )
+                }
+                Text(
+                    text = dateFormatter.format(Date(report.checkedAtMillis)),
+                    fontSize = 10.sp,
+                    color = Color.Gray
+                )
+            }
+
+            HorizontalDivider(color = Color.Gray.copy(alpha = 0.15f))
+
+            report.items.forEach { item ->
+                val (badgeColor, icon) = when (item.state) {
+                    StorageCheckState.VERIFIED -> Color(0xFF10B981) to Icons.Filled.CheckCircle
+                    StorageCheckState.WARNING -> Color(0xFFF59E0B) to Icons.Filled.WarningAmber
+                    StorageCheckState.FAILED -> Color(0xFFEF4444) to Icons.Filled.ErrorOutline
+                    StorageCheckState.UNAVAILABLE -> Color.Gray to Icons.Filled.CloudOff
+                }
+                Surface(
+                    color = badgeColor.copy(alpha = 0.08f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = badgeColor,
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = item.title,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = tr("محلياً: ${item.localSummary}", "Local: ${item.localSummary}"),
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
+                            )
+                            Text(
+                                text = tr("الخادم: ${item.remoteSummary}", "Server: ${item.remoteSummary}"),
+                                fontSize = 11.sp,
+                                color = badgeColor,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+
+            report.serverDiagnosticSummary?.takeIf { it.isNotBlank() }?.let { diag ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("storage_integrity_diagnostic_box")
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = diag,
+                            fontSize = 10.sp,
+                            lineHeight = 15.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

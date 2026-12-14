@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -52,8 +53,11 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.R
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.Contact
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.LogEntry
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.AppPreferences
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ExistingContactsNamingMode
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.PermissionManager
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.WhatsAppMonitoringConfig
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RenameMismatchedStatus
+import gamalsolutions.gamalprojects.autosavecontactscrm.ui.recovery.IdentityRecoveryScreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -109,12 +113,15 @@ fun AutoSaveCrmApp(
                     if (currentScreen != Screen.SPLASH &&
                         currentScreen != Screen.SUBSCRIPTION_GATE &&
                         currentScreen != Screen.ACCOUNT_RECOVERY &&
+                        currentScreen != Screen.IDENTITY_RECOVERY &&
                         !hasAppAccess
                     ) {
                         viewModel.stopMonitoring()
                         viewModel.navigateTo(Screen.SUBSCRIPTION_GATE)
                     }
                 }
+
+                val context = LocalContext.current
 
                 when (currentScreen) {
                     Screen.SPLASH -> {
@@ -141,6 +148,9 @@ fun AutoSaveCrmApp(
                             },
                             onOpenRecovery = {
                                 viewModel.navigateTo(Screen.ACCOUNT_RECOVERY)
+                            },
+                            onOpenIdentityRecovery = {
+                                viewModel.navigateTo(Screen.IDENTITY_RECOVERY)
                             },
                             onUnlocked = {
                                 viewModel.navigateTo(Screen.DASHBOARD)
@@ -180,6 +190,29 @@ fun AutoSaveCrmApp(
                             }
                         }
                     }
+                    Screen.IDENTITY_RECOVERY if !hasAppAccess -> {
+                        IdentityRecoveryScreen(
+                            showTopBar = true,
+                            onSuccess = { oldUserId ->
+                                Toast.makeText(
+                                    context,
+                                    trText(appLanguage, "تم استعادة هويتك: $oldUserId", "Identity restored: $oldUserId"),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                subscriptionViewModel.onIdentityRecovered(oldUserId) {
+                                    if (subscriptionViewModel.hasAppAccess.value) {
+                                        viewModel.navigateTo(Screen.DASHBOARD)
+                                        viewModel.tryStartMonitoringAutomatically()
+                                    } else {
+                                        viewModel.navigateTo(Screen.SUBSCRIPTION_GATE)
+                                    }
+                                }
+                            },
+                            onSkip = {
+                                viewModel.navigateTo(Screen.SUBSCRIPTION_GATE)
+                            }
+                        )
+                    }
                     else -> {
                         AppNavigationDrawer(
                             viewModel = viewModel,
@@ -196,7 +229,8 @@ fun AutoSaveCrmApp(
                     )
                 } else if (needsMigrationPrompt &&
                     currentScreen != Screen.SPLASH &&
-                    currentScreen != Screen.ACCOUNT_RECOVERY
+                    currentScreen != Screen.ACCOUNT_RECOVERY &&
+                    currentScreen != Screen.IDENTITY_RECOVERY
                 ) {
                     ExistingAccountMigrationDialog(
                         errorMessage = migrationError,
@@ -342,6 +376,12 @@ fun AppNavigationDrawer(
                 drawerContainerColor = MaterialTheme.colorScheme.background,
                 modifier = Modifier.width(310.dp)
             ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .testTag("navigation_drawer_scroll_column")
+                ) {
                 // Drawer header
                 Box(
                     modifier = Modifier
@@ -479,6 +519,17 @@ fun AppNavigationDrawer(
                 )
 
                 DrawerMenuItem(
+                    label = tr("استعادة الهوية بعد الفورمات", "Recover Identity"),
+                    testTag = "menu_item_identity_recovery",
+                    icon = Icons.Filled.ManageAccounts,
+                    isSelected = currentScreen == Screen.IDENTITY_RECOVERY,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        viewModel.navigateTo(Screen.IDENTITY_RECOVERY)
+                    }
+                )
+
+                DrawerMenuItem(
                     label = if (isCurrentlySubscribed) {
                         tr("حالة الاشتراك (مشترك بالفعل)", "Subscription Status (Active)")
                     } else {
@@ -496,10 +547,10 @@ fun AppNavigationDrawer(
                     }
                 )
 
-                Spacer(modifier = Modifier.weight(1f))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 // Footer section
-                Divider(modifier = Modifier.padding(horizontal = 16.dp))
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                 val effectiveUsedCount = if (isCurrentlySubscribed) {
                     activeSubscription?.usedContacts ?: totalContacts
                 } else {
@@ -547,6 +598,7 @@ fun AppNavigationDrawer(
                         color = Color.Gray
                     )
                 }
+                }
             }
         }
     ) {
@@ -564,6 +616,7 @@ fun AppNavigationDrawer(
                                 Screen.SETTINGS -> tr("الإعدادات", "Settings")
                                 Screen.SUBSCRIPTION_DETAILS -> tr("تفاصيل اشتراكي", "Subscription Details")
                                 Screen.ACCOUNT_RECOVERY -> tr("استعادة الحساب", "Account Recovery")
+                                Screen.IDENTITY_RECOVERY -> tr("استعادة الهوية بعد الفورمات", "Identity Recovery")
                                 else -> ""
                             },
                             fontWeight = FontWeight.Bold,
@@ -640,6 +693,7 @@ fun AppNavigationDrawer(
                     Screen.SUBSCRIPTION_DETAILS -> SubscriptionDetailsScreen(
                         subscriptionViewModel = subscriptionViewModel,
                         onOpenRecovery = { viewModel.navigateTo(Screen.ACCOUNT_RECOVERY) },
+                        onOpenIdentityRecovery = { viewModel.navigateTo(Screen.IDENTITY_RECOVERY) },
                         onNavigateBack = { viewModel.navigateTo(Screen.DASHBOARD) }
                     )
                     Screen.ACCOUNT_RECOVERY -> AccountRecoveryScreen(
@@ -647,6 +701,22 @@ fun AppNavigationDrawer(
                         canNavigateBack = true,
                         onBack = { viewModel.navigateTo(Screen.SETTINGS) },
                         onReactivated = { viewModel.navigateTo(Screen.DASHBOARD) }
+                    )
+                    Screen.IDENTITY_RECOVERY -> IdentityRecoveryScreen(
+                        showTopBar = false,
+                        onSuccess = { oldUserId ->
+                            Toast.makeText(
+                                context,
+                                trText(appLanguage, "تم استعادة هويتك: $oldUserId", "Identity restored: $oldUserId"),
+                                Toast.LENGTH_LONG
+                            ).show()
+                            subscriptionViewModel.onIdentityRecovered(oldUserId) {
+                                viewModel.navigateTo(Screen.SETTINGS)
+                            }
+                        },
+                        onSkip = {
+                            viewModel.navigateTo(Screen.SETTINGS)
+                        }
                     )
                     else -> {}
                 }
@@ -2124,6 +2194,8 @@ fun SettingsScreen(
     val darkTheme by viewModel.isDarkMode.collectAsStateWithLifecycle()
     val contactPrefix by viewModel.contactNamePrefix.collectAsStateWithLifecycle()
     val nextCustomerId by viewModel.nextCustomerId.collectAsStateWithLifecycle()
+    val existingContactsNamingMode by viewModel.existingContactsNamingMode.collectAsStateWithLifecycle()
+    val isRenamingMismatched by viewModel.isRenamingMismatchedContacts.collectAsStateWithLifecycle()
 
     val activeSubscription by subscriptionViewModel.activeSubscription.collectAsStateWithLifecycle()
     val freeAccessState by subscriptionViewModel.freeAccessState.collectAsStateWithLifecycle()
@@ -2242,6 +2314,25 @@ fun SettingsScreen(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(tr("استعادة الحساب", "Recover Account"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedButton(
+                        onClick = { viewModel.navigateTo(Screen.IDENTITY_RECOVERY) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_identity_recovery_button")
+                    ) {
+                        Icon(Icons.Default.ManageAccounts, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = tr("استعادة الهوية بعد الفورمات", "Recover Identity After Format"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
             }
@@ -2646,6 +2737,244 @@ fun SettingsScreen(
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp
                         )
+                    }
+                }
+            }
+        }
+
+        // Existing Saved Contacts (Phonebook / WhatsApp) Naming Policy Card
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                modifier = Modifier.testTag("existing_contacts_naming_policy_card")
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ContactPhone,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr(
+                                    "الأرقام المحفوظة مسبقاً في الهاتف وواتساب",
+                                    "Already-Saved Phone & WhatsApp Contacts"
+                                ),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "تحديد ما إذا كان التطبيق يعيد تسمية الجهات المحفوظة بأسماء تخالف الصيغة المحددة أو يكتفي بالجهات الجديدة فقط.",
+                                    "Choose whether to rename already-saved contacts whose names differ from the app format or handle new unsaved contacts only."
+                                ),
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    val isNewOnly = existingContactsNamingMode == ExistingContactsNamingMode.NEW_ONLY
+                    val isRenameMismatched = existingContactsNamingMode == ExistingContactsNamingMode.RENAME_MISMATCHED
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isNewOnly) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                width = if (isNewOnly) 1.5.dp else 1.dp,
+                                color = if (isNewOnly) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    Color.Gray.copy(alpha = 0.25f)
+                                },
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                viewModel.setExistingContactsNamingMode(ExistingContactsNamingMode.NEW_ONLY)
+                            }
+                            .testTag("existing_naming_mode_new_only")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = isNewOnly,
+                                onClick = {
+                                    viewModel.setExistingContactsNamingMode(ExistingContactsNamingMode.NEW_ONLY)
+                                }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = tr(
+                                        "الاكتفاء بجهات الاتصال الجديدة غير المحفوظة مسبقاً",
+                                        "New unsaved contacts only"
+                                    ),
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    text = tr(
+                                        "الإبقاء على أسماء الأرقام المحفوظة مسبقاً كما هي دون أي تعديل.",
+                                        "Leave existing saved contact names in your phonebook and WhatsApp untouched."
+                                    ),
+                                    fontSize = 11.sp,
+                                    color = Color.Gray
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isRenameMismatched) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                width = if (isRenameMismatched) 1.5.dp else 1.dp,
+                                color = if (isRenameMismatched) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    Color.Gray.copy(alpha = 0.25f)
+                                },
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                viewModel.setExistingContactsNamingMode(ExistingContactsNamingMode.RENAME_MISMATCHED)
+                            }
+                            .testTag("existing_naming_mode_rename_mismatched")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = isRenameMismatched,
+                                onClick = {
+                                    viewModel.setExistingContactsNamingMode(ExistingContactsNamingMode.RENAME_MISMATCHED)
+                                }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = tr(
+                                        "إعادة تسمية المحفوظة المخالفة لصيغة التطبيق",
+                                        "Rename saved contacts differing from app format"
+                                    ),
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    text = tr(
+                                        "تحديث أسماء الأرقام المحفوظة مسبقاً التي تخالف الصيغة ($contactPrefix #) إلى صيغة التطبيق تلقائياً.",
+                                        "Automatically rename saved contacts whose names don't match '$contactPrefix #' to the app format."
+                                    ),
+                                    fontSize = 11.sp,
+                                    color = Color.Gray
+                                )
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = isRenameMismatched) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Button(
+                                onClick = {
+                                    viewModel.renameMismatchedSavedContactsNow { result ->
+                                        val message = when (result.status) {
+                                            RenameMismatchedStatus.MISSING_PERMISSIONS -> trText(
+                                                appLanguage,
+                                                "يرجى منح صلاحيات قراءة وتعديل جهات الاتصال أولاً",
+                                                "Please grant Contacts read/write permissions first"
+                                            )
+                                            RenameMismatchedStatus.QUOTA_REACHED -> trText(
+                                                appLanguage,
+                                                "تمت إعادة تسمية ${result.renamedCount} جهة وتوقف عند بلوغ حد الباقة",
+                                                "Renamed ${result.renamedCount} contacts before reaching plan limit"
+                                            )
+                                            RenameMismatchedStatus.SUCCESS -> if (result.renamedCount > 0) {
+                                                trText(
+                                                    appLanguage,
+                                                    "تمت إعادة تسمية ${result.renamedCount} جهة اتصال مخالفة للصيغة",
+                                                    "Renamed ${result.renamedCount} mismatched contacts to app format"
+                                                )
+                                            } else {
+                                                trText(
+                                                    appLanguage,
+                                                    "جميع الأرقام المحفوظة تطابق الصيغة الحالية بالفعل",
+                                                    "All saved contacts already match the app format"
+                                                )
+                                            }
+                                        }
+                                        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                                    }
+                                },
+                                enabled = !isRenamingMismatched,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("rename_mismatched_contacts_now_button")
+                            ) {
+                                if (isRenamingMismatched) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (isRenamingMismatched) {
+                                        tr("جارٍ الفحص وإعادة التسمية...", "Scanning & Renaming...")
+                                    } else {
+                                        tr("فحص وإعادة تسمية الجهات المخالفة الآن", "Scan & Rename Mismatched Contacts Now")
+                                    },
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
                     }
                 }
             }

@@ -345,7 +345,7 @@ fun ExistingAccountMigrationDialog(
 @Composable
 fun SubscriptionDetailsScreen(
     subscriptionViewModel: SubscriptionViewModel,
-    onOpenRecovery: () -> Unit,
+    onOpenRecovery: (() -> Unit)? = null,
     onOpenIdentityRecovery: (() -> Unit)? = null,
     onNavigateBack: () -> Unit
 ) {
@@ -500,17 +500,19 @@ fun SubscriptionDetailsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Button(
-                            onClick = onOpenRecovery,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("details_open_recovery_button")
-                        ) {
-                            Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(tr("استعادة الحساب", "Recover Account"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        if (onOpenRecovery != null) {
+                            Button(
+                                onClick = onOpenRecovery,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("details_open_recovery_button")
+                            ) {
+                                Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(tr("استعادة الحساب", "Recover Account"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
 
                         OutlinedButton(
@@ -852,6 +854,10 @@ private fun AuditEventRowCard(
     }
 }
 
+/*
+ * تم تعليق شاشة استعادة الحساب المستقلة التي كانت تعتمد على إدخال كود الاستعادة RCV فقط،
+ * بعد استبدالها بشاشة الاستعادة ذات الخطوتين (التحقق عبر البريد/الجوال ثم كود الاستعادة) في IdentityRecoveryScreen.
+ *
 @Composable
 fun AccountRecoveryScreen(
     subscriptionViewModel: SubscriptionViewModel,
@@ -859,384 +865,6 @@ fun AccountRecoveryScreen(
     onBack: () -> Unit,
     onReactivated: () -> Unit = onBack
 ) {
-    BackHandler(enabled = canNavigateBack) { onBack() }
-    val context = LocalContext.current
-    val appLanguage = LocalAppLanguage.current
-    val isRestoring by subscriptionViewModel.isRestoringAccount.collectAsStateWithLifecycle()
-    val restoreResult by subscriptionViewModel.restoreResult.collectAsStateWithLifecycle()
-    val isSuspended by subscriptionViewModel.isAccountSuspended.collectAsStateWithLifecycle()
-    val profile by subscriptionViewModel.currentProfile.collectAsStateWithLifecycle()
-    val snapshot by subscriptionViewModel.identitySnapshot.collectAsStateWithLifecycle()
-
-    var secretInput by remember { mutableStateOf("") }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp)
-            .testTag("account_recovery_screen"),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        if (canNavigateBack) {
-            TextButton(
-                onClick = onBack,
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("recovery_back_button")
-            ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(tr("العودة", "Back"), fontWeight = FontWeight.Bold)
-            }
-        }
-
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(18.dp),
-            elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(18.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Restore,
-                            contentDescription = tr("استعادة الحساب", "Recover Account"),
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column {
-                        Text(
-                            text = tr("استعادة الحساب عبر رمز الاستعادة", "Recover Account via Secret"),
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 16.sp
-                        )
-                        Text(
-                            text = tr(
-                                "أدخل رمز الاستعادة بصيغة RCV-XXXX-XXXX لنقل الاشتراك إلى هذا الجهاز.",
-                                "Enter your RCV-XXXX-XXXX secret to transfer subscription ownership to this device."
-                            ),
-                            fontSize = 11.sp,
-                            color = Color.Gray
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                OutlinedTextField(
-                    value = secretInput,
-                    onValueChange = {
-                        secretInput = it.uppercase()
-                        if (restoreResult != null) subscriptionViewModel.clearRestoreResult()
-                    },
-                    label = { Text(tr("رمز الاستعادة", "Recovery Secret")) },
-                    placeholder = { Text("RCV-XXXX-XXXX") },
-                    leadingIcon = { Icon(Icons.Filled.Key, contentDescription = null) },
-                    trailingIcon = {
-                        if (secretInput.isNotEmpty()) {
-                            IconButton(
-                                onClick = {
-                                    secretInput = ""
-                                    subscriptionViewModel.clearRestoreResult()
-                                },
-                                modifier = Modifier.size(48.dp)
-                            ) {
-                                Icon(Icons.Filled.Clear, contentDescription = tr("مسح", "Clear"))
-                            }
-                        } else {
-                            IconButton(
-                                onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    val clip = cm?.primaryClip?.getItemAt(0)?.text?.toString()?.trim()
-                                    if (!clip.isNullOrBlank()) {
-                                        secretInput = clip.uppercase()
-                                    }
-                                },
-                                modifier = Modifier.size(48.dp)
-                            ) {
-                                Icon(Icons.Filled.ContentPaste, contentDescription = tr("لصق", "Paste"))
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    textStyle = LocalTextStyle.current.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        textDirection = TextDirection.Ltr
-                    ),
-                    keyboardOptions = KeyboardOptions(
-                        capitalization = KeyboardCapitalization.Characters,
-                        imeAction = ImeAction.Done
-                    ),
-                    keyboardActions = KeyboardActions(onDone = {
-                        if (!isRestoring) subscriptionViewModel.restoreAccountBySecret(secretInput)
-                    }),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("recovery_secret_input")
-                )
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                Button(
-                    onClick = { subscriptionViewModel.restoreAccountBySecret(secretInput) },
-                    enabled = !isRestoring && secretInput.isNotBlank(),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("restore_account_submit_button")
-                ) {
-                    if (isRestoring) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                    }
-                    Icon(Icons.Filled.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = tr("استعادة الحساب الآن", "Restore Account Now"),
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp
-                    )
-                }
-            }
-        }
-
-        // Result Rendering
-        when (val result = restoreResult) {
-            is RestoreAccountResult.Failed -> {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFFEF4444).copy(alpha = 0.12f)),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(1.dp, Color(0xFFEF4444).copy(alpha = 0.45f), RoundedCornerShape(16.dp))
-                        .testTag("restore_failed_card")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Filled.ErrorOutline, contentDescription = null, tint = Color(0xFFEF4444))
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = result.reason,
-                            color = Color(0xFFEF4444),
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp
-                        )
-                    }
-                }
-            }
-            is RestoreAccountResult.AlreadyActive -> {
-                val accent = if (result.isSuspended) Color(0xFFF59E0B) else Color(0xFF10B981)
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = accent.copy(alpha = 0.12f)),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
-                        .testTag("restore_already_active_card")
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = if (result.isSuspended) Icons.Filled.HourglassTop else Icons.Filled.CheckCircle,
-                                contentDescription = null,
-                                tint = accent
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(
-                                text = result.message,
-                                color = accent,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp
-                            )
-                        }
-                        if (result.isSuspended && !result.whatsappMessage.isNullOrBlank()) {
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Button(
-                                onClick = { SubscriptionConstants.openWhatsApp(context, message = result.whatsappMessage) },
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .testTag("restore_whatsapp_button")
-                            ) {
-                                Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(tr("إرسال طلب التأكيد عبر واتساب", "Send Verification via WhatsApp"), fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                }
-            }
-            is RestoreAccountResult.SuspendedPendingVerification -> {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFFF59E0B).copy(alpha = 0.12f)),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.45f), RoundedCornerShape(16.dp))
-                        .testTag("restore_suspended_card")
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text(
-                            text = tr(
-                                "تم استبدال ملكية الجهاز وإيقاف الحساب مؤقتاً لحمايته",
-                                "Device Ownership Transferred — Account Suspended Pending Verification"
-                            ),
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 14.sp,
-                            color = Color(0xFFF59E0B)
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = tr(
-                                "أرسل رسالة التأكيد الجاهزة أدناه إلى دعم الواتساب (${SubscriptionConstants.SUPPORT_WHATSAPP_DISPLAY}) لإعادة تفعيل الاشتراك فوراً:",
-                                "Send the generated confirmation message below to WhatsApp support (${SubscriptionConstants.SUPPORT_WHATSAPP_DISPLAY}) to reactivate immediately:"
-                            ),
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Surface(
-                            color = MaterialTheme.colorScheme.surface,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            SelectionContainer {
-                                Text(
-                                    text = result.whatsappMessage,
-                                    fontSize = 12.sp,
-                                    lineHeight = 18.sp,
-                                    modifier = Modifier.padding(12.dp)
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Button(
-                            onClick = { SubscriptionConstants.openWhatsApp(context, message = result.whatsappMessage) },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("restore_whatsapp_button")
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(tr("فتح واتساب الدعم وإرسال الطلب", "Open WhatsApp Support"), fontWeight = FontWeight.Bold)
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        OutlinedButton(
-                            onClick = {
-                                copyToClipboard(context, trText(appLanguage, "رسالة التأكيد", "Verification Message"), result.whatsappMessage, appLanguage)
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                        ) {
-                            Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(tr("نسخ نص الرسالة", "Copy Message Text"), fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-            null -> Unit
-        }
-
-        if (isSuspended) {
-            val activeProf = profile
-            val remainingMins = activeProf?.subscriptionExpiresAt?.let {
-                ((it - System.currentTimeMillis()) / 60_000L).coerceAtLeast(0L)
-            } ?: activeProf?.remainingMinutes ?: 0L
-            val waPayload = SubscriptionConstants.buildWhatsAppMessage(
-                accountId = activeProf?.accountId ?: snapshot.userId,
-                accountType = activeProf?.accountType ?: SubscriptionConstants.ACCOUNT_TYPE_PENDING,
-                oldUserId = activeProf?.userId ?: snapshot.userId,
-                newUserId = snapshot.userId,
-                deviceModel = snapshot.deviceModel,
-                requestedAtMillis = activeProf?.restoreRequestedAt ?: System.currentTimeMillis(),
-                remainingMinutes = remainingMins
-            )
-
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
-                    .testTag("suspended_reactivation_panel")
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = tr("الحساب موقوف مؤقتاً بانتظار موافقة الإدارة", "Account Suspended Pending Admin Confirmation"),
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                        color = Color(0xFFF59E0B)
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = tr(
-                            "بعد مراسلة الدعم على واتساب وتأكيد هويتك، يمكنك فحص حالة إعادة التفعيل مع الخادم:",
-                            "After messaging WhatsApp support and confirming ownership, check reactivation status:"
-                        ),
-                        fontSize = 12.sp,
-                        color = Color.Gray
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Button(
-                        onClick = { SubscriptionConstants.openWhatsApp(context, message = waPayload) },
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("suspended_send_whatsapp_button")
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(tr("مراسلة واتساب الدعم (${SubscriptionConstants.SUPPORT_WHATSAPP_DISPLAY})", "Message WhatsApp Support"), fontWeight = FontWeight.Bold)
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedButton(
-                        onClick = {
-                            subscriptionViewModel.syncConnectionAndUserData(onAutoUnlocked = {
-                                Toast.makeText(
-                                    context,
-                                    trText(appLanguage, "تمت إعادة تفعيل الحساب بنجاح!", "Account reactivated!"),
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                                onReactivated()
-                            })
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("check_admin_reactivation_button")
-                    ) {
-                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(tr("التحقق من إعادة التفعيل الآن", "Check Reactivation Status"), fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
-    }
+    ...
 }
+*/

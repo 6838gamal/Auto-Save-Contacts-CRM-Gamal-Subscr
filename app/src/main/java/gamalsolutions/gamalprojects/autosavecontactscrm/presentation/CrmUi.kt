@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import gamalsolutions.gamalprojects.autosavecontactscrm.BuildConfig
 import gamalsolutions.gamalprojects.autosavecontactscrm.R
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.Contact
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.LogEntry
@@ -112,7 +113,7 @@ fun AutoSaveCrmApp(
                 LaunchedEffect(hasAppAccess, currentScreen) {
                     if (currentScreen != Screen.SPLASH &&
                         currentScreen != Screen.SUBSCRIPTION_GATE &&
-                        currentScreen != Screen.ACCOUNT_RECOVERY &&
+                        // currentScreen != Screen.ACCOUNT_RECOVERY &&
                         currentScreen != Screen.IDENTITY_RECOVERY &&
                         !hasAppAccess
                     ) {
@@ -146,9 +147,8 @@ fun AutoSaveCrmApp(
                                     viewModel.navigateTo(Screen.DASHBOARD)
                                 }
                             },
-                            onOpenRecovery = {
-                                viewModel.navigateTo(Screen.ACCOUNT_RECOVERY)
-                            },
+                            // تم تعليق الشاشة المستقلة لكود الاستعادة فقط لصالح شاشة الاستعادة الموحدة (الإيميل/الجوال + كود الاستعادة)
+                            onOpenRecovery = null,
                             onOpenIdentityRecovery = {
                                 viewModel.navigateTo(Screen.IDENTITY_RECOVERY)
                             },
@@ -158,6 +158,7 @@ fun AutoSaveCrmApp(
                             }
                         )
                     }
+                    /*
                     Screen.ACCOUNT_RECOVERY if !hasAppAccess -> {
                         Scaffold(
                             topBar = {
@@ -190,6 +191,7 @@ fun AutoSaveCrmApp(
                             }
                         }
                     }
+                    */
                     Screen.IDENTITY_RECOVERY if !hasAppAccess -> {
                         IdentityRecoveryScreen(
                             showTopBar = true,
@@ -229,7 +231,7 @@ fun AutoSaveCrmApp(
                     )
                 } else if (needsMigrationPrompt &&
                     currentScreen != Screen.SPLASH &&
-                    currentScreen != Screen.ACCOUNT_RECOVERY &&
+                    // currentScreen != Screen.ACCOUNT_RECOVERY &&
                     currentScreen != Screen.IDENTITY_RECOVERY
                 ) {
                     ExistingAccountMigrationDialog(
@@ -507,6 +509,8 @@ fun AppNavigationDrawer(
                     }
                 )
 
+                /*
+                 * تم تعليق خيار شاشة كود الاستعادة المستقلة لصالح شاشة الاستعادة عبر الإيميل أو الجوال + كود الاستعادة.
                 DrawerMenuItem(
                     label = tr("استعادة الحساب", "Recover Account"),
                     testTag = "menu_item_account_recovery",
@@ -517,6 +521,7 @@ fun AppNavigationDrawer(
                         viewModel.navigateTo(Screen.ACCOUNT_RECOVERY)
                     }
                 )
+                */
 
                 DrawerMenuItem(
                     label = tr("استعادة الهوية بعد الفورمات", "Recover Identity"),
@@ -593,7 +598,7 @@ fun AppNavigationDrawer(
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = tr("الإصدار v1.0.0", "Version v1.0.0"),
+                        text = tr("الإصدار v${BuildConfig.VERSION_NAME}", "Version v${BuildConfig.VERSION_NAME}"),
                         fontSize = 11.sp,
                         color = Color.Gray
                     )
@@ -615,8 +620,8 @@ fun AppNavigationDrawer(
                                 Screen.PERMISSIONS -> tr("إدارة الصلاحيات", "Permissions")
                                 Screen.SETTINGS -> tr("الإعدادات", "Settings")
                                 Screen.SUBSCRIPTION_DETAILS -> tr("تفاصيل اشتراكي", "Subscription Details")
-                                Screen.ACCOUNT_RECOVERY -> tr("استعادة الحساب", "Account Recovery")
-                                Screen.IDENTITY_RECOVERY -> tr("استعادة الهوية بعد الفورمات", "Identity Recovery")
+                                // Screen.ACCOUNT_RECOVERY -> tr("استعادة الحساب", "Account Recovery")
+                                Screen.IDENTITY_RECOVERY -> tr("استعادة الحساب بعد الفورمات", "Identity Recovery")
                                 else -> ""
                             },
                             fontWeight = FontWeight.Bold,
@@ -692,16 +697,18 @@ fun AppNavigationDrawer(
                     Screen.SETTINGS -> SettingsScreen(viewModel, subscriptionViewModel)
                     Screen.SUBSCRIPTION_DETAILS -> SubscriptionDetailsScreen(
                         subscriptionViewModel = subscriptionViewModel,
-                        onOpenRecovery = { viewModel.navigateTo(Screen.ACCOUNT_RECOVERY) },
+                        onOpenRecovery = null,
                         onOpenIdentityRecovery = { viewModel.navigateTo(Screen.IDENTITY_RECOVERY) },
                         onNavigateBack = { viewModel.navigateTo(Screen.DASHBOARD) }
                     )
+                    /*
                     Screen.ACCOUNT_RECOVERY -> AccountRecoveryScreen(
                         subscriptionViewModel = subscriptionViewModel,
                         canNavigateBack = true,
                         onBack = { viewModel.navigateTo(Screen.SETTINGS) },
                         onReactivated = { viewModel.navigateTo(Screen.DASHBOARD) }
                     )
+                    */
                     Screen.IDENTITY_RECOVERY -> IdentityRecoveryScreen(
                         showTopBar = false,
                         onSuccess = { oldUserId ->
@@ -2274,8 +2281,8 @@ fun SettingsScreen(
                             )
                             Text(
                                 text = tr(
-                                    "عرض سجل الاشتراك والتواريخ أو استعادة الاشتراك برمز الاستعادة RCV.",
-                                    "View subscription timeline or restore ownership using your RCV secret."
+                                    "عرض سجل الاشتراك والتواريخ أو استعادة الحساب عبر البريد/الجوال وكود الاستعادة.",
+                                    "View subscription timeline or recover your account via email/phone and recovery code."
                                 ),
                                 fontSize = 11.sp,
                                 color = Color.Gray
@@ -2285,36 +2292,34 @@ fun SettingsScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    Button(
+                        onClick = { viewModel.navigateTo(Screen.SUBSCRIPTION_DETAILS) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_subscription_details_button")
                     ) {
-                        Button(
-                            onClick = { viewModel.navigateTo(Screen.SUBSCRIPTION_DETAILS) },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("settings_subscription_details_button")
-                        ) {
-                            Icon(Icons.Default.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(tr("تفاصيل اشتراكي", "My Subscription"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
-
-                        OutlinedButton(
-                            onClick = { viewModel.navigateTo(Screen.ACCOUNT_RECOVERY) },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("settings_account_recovery_button")
-                        ) {
-                            Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(tr("استعادة الحساب", "Recover Account"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
+                        Icon(Icons.Default.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(tr("تفاصيل اشتراكي", "My Subscription"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
+
+                    /*
+                     * تم تعليق زر الشاشة المستقلة لكود الاستعادة فقط لصالح شاشة الاستعادة عبر الإيميل أو الجوال.
+                    OutlinedButton(
+                        onClick = { viewModel.navigateTo(Screen.ACCOUNT_RECOVERY) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_account_recovery_button")
+                    ) {
+                        Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(tr("استعادة الحساب", "Recover Account"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    */
 
                     Spacer(modifier = Modifier.height(10.dp))
 
@@ -3225,7 +3230,11 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(text = tr("إصدار التطبيق:", "App Version:"), fontSize = 12.sp, color = Color.Gray)
-                        Text(text = tr("1.0.0 (بناء احترافي مسجل)", "1.0.0 (Production Build)"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = tr("${BuildConfig.VERSION_NAME} (بناء مسجل)", "${BuildConfig.VERSION_NAME} (Production Build)"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {

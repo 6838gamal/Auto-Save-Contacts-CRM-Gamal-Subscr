@@ -606,7 +606,8 @@ enum class Screen {
     PERMISSIONS,
     SETTINGS,
     SUBSCRIPTION_DETAILS,
-    ACCOUNT_RECOVERY,
+    // تم تعليق الشاشة القديمة المستقلة لكود الاستعادة فقط بعد اعتماد شاشة الاستعادة عبر الإيميل أو الجوال + كود الاستعادة
+    // ACCOUNT_RECOVERY,
     IDENTITY_RECOVERY
 }
 

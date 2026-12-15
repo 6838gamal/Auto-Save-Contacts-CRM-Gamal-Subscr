@@ -482,18 +482,37 @@ fun SubscriptionGateScreen(
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 12.sp
                                 )
-                                if (onOpenRecovery != null) {
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    TextButton(
-                                        onClick = onOpenRecovery,
-                                        modifier = Modifier.testTag("gate_suspended_open_recovery_button")
-                                    ) {
-                                        Text(
-                                            text = tr("إرسال رسالة التأكيد / التحقق الآن", "Open Recovery & WhatsApp Support"),
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 12.sp
-                                        )
-                                    }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                TextButton(
+                                    onClick = {
+                                        if (onOpenRecovery != null) {
+                                            onOpenRecovery()
+                                        } else {
+                                            val remainingMins = currentProfile?.subscriptionExpiresAt?.let {
+                                                ((it - System.currentTimeMillis()) / 60_000L).coerceAtLeast(0L)
+                                            } ?: currentProfile?.remainingMinutes ?: 0L
+                                            val waPayload = gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants.buildWhatsAppMessage(
+                                                accountId = currentProfile?.accountId ?: snapshot.userId,
+                                                accountType = currentProfile?.accountType ?: gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants.ACCOUNT_TYPE_PENDING,
+                                                oldUserId = currentProfile?.userId ?: snapshot.userId,
+                                                newUserId = snapshot.userId,
+                                                deviceModel = snapshot.deviceModel,
+                                                requestedAtMillis = currentProfile?.restoreRequestedAt ?: System.currentTimeMillis(),
+                                                remainingMinutes = remainingMins
+                                            )
+                                            gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants.openWhatsApp(
+                                                context = context,
+                                                message = waPayload
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("gate_suspended_open_recovery_button")
+                                ) {
+                                    Text(
+                                        text = tr("مراسلة الدعم عبر واتساب للتأكيد", "Message WhatsApp Support to Verify"),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    )
                                 }
                             }
                         }

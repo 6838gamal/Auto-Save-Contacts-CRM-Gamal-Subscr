@@ -19,12 +19,28 @@ enum class ExistingContactsNamingMode(val key: String) {
     }
 }
 
+enum class SavedContactsRenameScope(val key: String) {
+    ALL_SAVED("all_saved"),
+    INCOMING_ONLY("incoming_only");
+
+    companion object {
+        fun fromKey(raw: String?): SavedContactsRenameScope {
+            return if (raw?.trim().equals(INCOMING_ONLY.key, ignoreCase = true)) {
+                INCOMING_ONLY
+            } else {
+                ALL_SAVED
+            }
+        }
+    }
+}
+
 object AppPreferences {
     private const val PREFS_NAME = "crm_app_preferences"
     private const val KEY_DARK_MODE = "app_theme_dark"
     private const val KEY_LANGUAGE = "app_language"
     private const val KEY_CONTACT_PREFIX = "contact_name_prefix"
     private const val KEY_EXISTING_CONTACTS_NAMING_MODE = "existing_contacts_naming_mode"
+    private const val KEY_SAVED_CONTACTS_RENAME_SCOPE = "saved_contacts_rename_scope"
     private const val KEY_BOUND_RECOVERY_CONTACT = "bound_recovery_contact"
     private const val KEY_BOUND_RECOVERY_TYPE = "bound_recovery_type"
     private const val KEY_STARTUP_ACCOUNT_PROMPT_DISMISSED = "startup_account_prompt_dismissed"
@@ -138,6 +154,22 @@ object AppPreferences {
     ): ExistingContactsNamingMode {
         prefs(context).edit().putString(KEY_EXISTING_CONTACTS_NAMING_MODE, mode.key).apply()
         return mode
+    }
+
+    fun hasSavedContactsRenameScopePreference(context: Context): Boolean =
+        prefs(context).contains(KEY_SAVED_CONTACTS_RENAME_SCOPE)
+
+    fun getSavedContactsRenameScope(context: Context): SavedContactsRenameScope {
+        val raw = prefs(context).getString(KEY_SAVED_CONTACTS_RENAME_SCOPE, null)
+        return SavedContactsRenameScope.fromKey(raw)
+    }
+
+    fun setSavedContactsRenameScope(
+        context: Context,
+        scope: SavedContactsRenameScope
+    ): SavedContactsRenameScope {
+        prefs(context).edit().putString(KEY_SAVED_CONTACTS_RENAME_SCOPE, scope.key).apply()
+        return scope
     }
 
     fun getBoundRecoveryContact(context: Context): String? {

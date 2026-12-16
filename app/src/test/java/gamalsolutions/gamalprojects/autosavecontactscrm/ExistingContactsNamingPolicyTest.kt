@@ -1,6 +1,15 @@
 package gamalsolutions.gamalprojects.autosavecontactscrm
 
+import android.app.Application
 import android.content.Context
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.AppDatabase
@@ -10,6 +19,12 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ExistingContact
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.NativeContactsGateway
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.NativePhoneContact
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.PhoneNumberUtils
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SavedContactsRenameScope
+import gamalsolutions.gamalprojects.autosavecontactscrm.presentation.AppLanguage
+import gamalsolutions.gamalprojects.autosavecontactscrm.presentation.CrmViewModel
+import gamalsolutions.gamalprojects.autosavecontactscrm.presentation.LocalAppLanguage
+import gamalsolutions.gamalprojects.autosavecontactscrm.presentation.PrefixChangedNamingPolicyDialog
+import gamalsolutions.gamalprojects.autosavecontactscrm.presentation.SavedContactsRenameScopeSection
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ContactsRepository
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RenameMismatchedStatus
 import kotlinx.coroutines.test.runTest
@@ -18,10 +33,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
 
 private class FakeNativeContactsGateway : NativeContactsGateway {
     var permissionsGranted: Boolean = true
@@ -60,6 +77,9 @@ private class FakeNativeContactsGateway : NativeContactsGateway {
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class ExistingContactsNamingPolicyTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
 
     private lateinit var context: Context
     private lateinit var db: AppDatabase
@@ -197,5 +217,120 @@ class ExistingContactsNamingPolicyTest {
         assertTrue(gateway.insertedContacts.isEmpty())
         assertEquals(listOf(201L to "عميل مميز 1"), gateway.renamedEvents)
         assertEquals("عميل مميز 1", gateway.contacts.first().displayName)
+    }
+
+    @Test
+    fun savedContactsRenameScope_defaultsToAllSaved_andPersistsIncomingOnly() {
+        assertEquals(SavedContactsRenameScope.ALL_SAVED, SavedContactsRenameScope.fromKey(null))
+        assertEquals(SavedContactsRenameScope.ALL_SAVED, SavedContactsRenameScope.fromKey("unknown"))
+        assertEquals(SavedContactsRenameScope.INCOMING_ONLY, SavedContactsRenameScope.fromKey("incoming_only"))
+
+        assertFalse(AppPreferences.hasSavedContactsRenameScopePreference(context))
+        assertEquals(SavedContactsRenameScope.ALL_SAVED, AppPreferences.getSavedContactsRenameScope(context))
+
+        AppPreferences.setSavedContactsRenameScope(context, SavedContactsRenameScope.INCOMING_ONLY)
+        assertTrue(AppPreferences.hasSavedContactsRenameScopePreference(context))
+        assertEquals(SavedContactsRenameScope.INCOMING_ONLY, AppPreferences.getSavedContactsRenameScope(context))
+    }
+
+    @Test
+    fun crmViewModel_applyPrefixNamingChoice_setsModeAndScopeCleanly() {
+        val app = context as Application
+        val viewModel = CrmViewModel(app)
+        ShadowLooper.idleMainLooper()
+
+        var batchTriggered = false
+        viewModel.applyPrefixNamingChoice(
+            mode = ExistingContactsNamingMode.RENAME_MISMATCHED,
+            scope = SavedContactsRenameScope.INCOMING_ONLY,
+            runBatchNow = true,
+            onBatchResult = { batchTriggered = true }
+        )
+        ShadowLooper.idleMainLooper()
+
+        assertEquals(ExistingContactsNamingMode.RENAME_MISMATCHED, viewModel.existingContactsNamingMode.value)
+        assertEquals(SavedContactsRenameScope.INCOMING_ONLY, viewModel.savedContactsRenameScope.value)
+        assertEquals(SavedContactsRenameScope.INCOMING_ONLY, AppPreferences.getSavedContactsRenameScope(context))
+        assertFalse(batchTriggered)
+
+        viewModel.applyPrefixNamingChoice(
+            mode = ExistingContactsNamingMode.NEW_ONLY,
+            scope = SavedContactsRenameScope.INCOMING_ONLY,
+            runBatchNow = false
+        )
+        ShadowLooper.idleMainLooper()
+        assertEquals(ExistingContactsNamingMode.NEW_ONLY, viewModel.existingContactsNamingMode.value)
+    }
+
+    @Test
+    fun prefixChangedNamingPolicyDialog_displaysChoicesAndInvokesCallbacks() {
+        var allSavedClicks = 0
+        var incomingOnlyClicks = 0
+        var newOnlyClicks = 0
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalAppLanguage provides AppLanguage.ARABIC) {
+                MaterialTheme {
+                    PrefixChangedNamingPolicyDialog(
+                        newPrefix = "عميل VIP",
+                        onRenameAllSaved = { allSavedClicks++ },
+                        onRenameIncomingOnly = { incomingOnlyClicks++ },
+                        onKeepNewOnly = { newOnlyClicks++ },
+                        onDismiss = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("prefix_changed_policy_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("prefix_dialog_rename_all_saved")
+            .assertIsDisplayed()
+            .assertTextContains("تغيير الأسماء المحفوظة", substring = true)
+            .performClick()
+        assertEquals(1, allSavedClicks)
+
+        composeRule.onNodeWithTag("prefix_dialog_rename_incoming_only")
+            .assertIsDisplayed()
+            .assertTextContains("فقط التي تراسلني من جديد", substring = true)
+            .performClick()
+        assertEquals(1, incomingOnlyClicks)
+
+        composeRule.onNodeWithTag("prefix_dialog_new_only")
+            .assertIsDisplayed()
+            .performClick()
+        assertEquals(1, newOnlyClicks)
+    }
+
+    @Test
+    fun savedContactsRenameScopeSection_switchesBetweenAllSavedButtonAndIncomingOnlyBadge() {
+        val selectedScope = mutableStateOf(SavedContactsRenameScope.ALL_SAVED)
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalAppLanguage provides AppLanguage.ARABIC) {
+                MaterialTheme {
+                    SavedContactsRenameScopeSection(
+                        contactPrefix = "عميل",
+                        selectedScope = selectedScope.value,
+                        isRenamingMismatched = false,
+                        onSelectScope = { selectedScope.value = it },
+                        onRenameNowClick = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("rename_scope_all_saved").assertIsDisplayed()
+        composeRule.onNodeWithTag("rename_scope_incoming_only").assertIsDisplayed()
+        composeRule.onNodeWithTag("rename_mismatched_contacts_now_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("rename_scope_incoming_only_badge").assertDoesNotExist()
+
+        composeRule.onNodeWithTag("rename_scope_incoming_only").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(SavedContactsRenameScope.INCOMING_ONLY, selectedScope.value)
+        composeRule.onNodeWithTag("rename_scope_incoming_only_badge").assertIsDisplayed()
+        composeRule.onNodeWithTag("rename_mismatched_contacts_now_button").assertDoesNotExist()
     }
 }

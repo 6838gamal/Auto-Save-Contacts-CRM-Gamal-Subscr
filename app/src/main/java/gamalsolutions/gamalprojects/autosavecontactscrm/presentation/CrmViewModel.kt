@@ -17,6 +17,7 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.managers.AppPreferences
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ContactsManager
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ExistingContactsNamingMode
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.PermissionManager
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SavedContactsRenameScope
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.WhatsAppMonitoringConfig
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ContactsRepository
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RenameMismatchedResult
@@ -128,6 +129,9 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
     private val _existingContactsNamingMode = MutableStateFlow(AppPreferences.getExistingContactsNamingMode(application))
     val existingContactsNamingMode: StateFlow<ExistingContactsNamingMode> = _existingContactsNamingMode.asStateFlow()
 
+    private val _savedContactsRenameScope = MutableStateFlow(AppPreferences.getSavedContactsRenameScope(application))
+    val savedContactsRenameScope: StateFlow<SavedContactsRenameScope> = _savedContactsRenameScope.asStateFlow()
+
     private val _isRenamingMismatchedContacts = MutableStateFlow(false)
     val isRenamingMismatchedContacts: StateFlow<Boolean> = _isRenamingMismatchedContacts.asStateFlow()
 
@@ -178,6 +182,13 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
                 val parsedMode = ExistingContactsNamingMode.fromKey(existingModeSetting.value)
                 AppPreferences.setExistingContactsNamingMode(application, parsedMode)
                 _existingContactsNamingMode.value = parsedMode
+            }
+
+            val renameScopeSetting = db.settingDao().getSetting("saved_contacts_rename_scope")
+            if (renameScopeSetting != null && !AppPreferences.hasSavedContactsRenameScopePreference(application)) {
+                val parsedScope = SavedContactsRenameScope.fromKey(renameScopeSetting.value)
+                AppPreferences.setSavedContactsRenameScope(application, parsedScope)
+                _savedContactsRenameScope.value = parsedScope
             }
 
             val emailSetting = db.settingDao().getSetting("gmail_account")
@@ -375,6 +386,29 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
         _existingContactsNamingMode.value = saved
         viewModelScope.launch {
             db.settingDao().insertSetting(SettingEntity("existing_contacts_naming_mode", saved.key))
+        }
+    }
+
+    fun setSavedContactsRenameScope(scope: SavedContactsRenameScope) {
+        val saved = AppPreferences.setSavedContactsRenameScope(getApplication(), scope)
+        _savedContactsRenameScope.value = saved
+        viewModelScope.launch {
+            db.settingDao().insertSetting(SettingEntity("saved_contacts_rename_scope", saved.key))
+        }
+    }
+
+    fun applyPrefixNamingChoice(
+        mode: ExistingContactsNamingMode,
+        scope: SavedContactsRenameScope,
+        runBatchNow: Boolean,
+        onBatchResult: ((RenameMismatchedResult) -> Unit)? = null
+    ) {
+        setExistingContactsNamingMode(mode)
+        setSavedContactsRenameScope(scope)
+        if (runBatchNow && mode == ExistingContactsNamingMode.RENAME_MISMATCHED && scope == SavedContactsRenameScope.ALL_SAVED) {
+            renameMismatchedSavedContactsNow { res ->
+                onBatchResult?.invoke(res)
+            }
         }
     }
 

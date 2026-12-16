@@ -56,7 +56,9 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.database.LogEntry
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.AppPreferences
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ExistingContactsNamingMode
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.PermissionManager
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SavedContactsRenameScope
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.WhatsAppMonitoringConfig
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RenameMismatchedResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RenameMismatchedStatus
 import gamalsolutions.gamalprojects.autosavecontactscrm.ui.recovery.IdentityRecoveryScreen
 import kotlinx.coroutines.delay
@@ -2236,7 +2238,38 @@ fun SettingsScreen(
     val contactPrefix by viewModel.contactNamePrefix.collectAsStateWithLifecycle()
     val nextCustomerId by viewModel.nextCustomerId.collectAsStateWithLifecycle()
     val existingContactsNamingMode by viewModel.existingContactsNamingMode.collectAsStateWithLifecycle()
+    val savedContactsRenameScope by viewModel.savedContactsRenameScope.collectAsStateWithLifecycle()
     val isRenamingMismatched by viewModel.isRenamingMismatchedContacts.collectAsStateWithLifecycle()
+    var pendingPrefixPolicyPrompt by remember { mutableStateOf<String?>(null) }
+
+    fun showBatchRenameResultToast(result: RenameMismatchedResult) {
+        val message = when (result.status) {
+            RenameMismatchedStatus.MISSING_PERMISSIONS -> trText(
+                appLanguage,
+                "يرجى منح صلاحيات قراءة وتعديل جهات الاتصال أولاً",
+                "Please grant Contacts read/write permissions first"
+            )
+            RenameMismatchedStatus.QUOTA_REACHED -> trText(
+                appLanguage,
+                "تمت إعادة تسمية ${result.renamedCount} جهة وتوقف عند بلوغ حد الباقة",
+                "Renamed ${result.renamedCount} contacts before reaching plan limit"
+            )
+            RenameMismatchedStatus.SUCCESS -> if (result.renamedCount > 0) {
+                trText(
+                    appLanguage,
+                    "تمت إعادة تسمية ${result.renamedCount} جهة اتصال مخالفة للصيغة",
+                    "Renamed ${result.renamedCount} mismatched contacts to app format"
+                )
+            } else {
+                trText(
+                    appLanguage,
+                    "جميع الأرقام المحفوظة تطابق الصيغة الحالية بالفعل",
+                    "All saved contacts already match the app format"
+                )
+            }
+        }
+        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+    }
 
     val activeSubscription by subscriptionViewModel.activeSubscription.collectAsStateWithLifecycle()
     val freeAccessState by subscriptionViewModel.freeAccessState.collectAsStateWithLifecycle()
@@ -2247,6 +2280,58 @@ fun SettingsScreen(
     val startupAccountPromptDismissed by subscriptionViewModel.startupAccountPromptDismissed.collectAsStateWithLifecycle()
     val isSubmittingStartupAccount by subscriptionViewModel.isSubmittingStartupAccount.collectAsStateWithLifecycle()
     val startupAccountError by subscriptionViewModel.startupAccountError.collectAsStateWithLifecycle()
+
+    pendingPrefixPolicyPrompt?.let { updatedPrefix ->
+        PrefixChangedNamingPolicyDialog(
+            newPrefix = updatedPrefix,
+            onRenameAllSaved = {
+                pendingPrefixPolicyPrompt = null
+                viewModel.applyPrefixNamingChoice(
+                    mode = ExistingContactsNamingMode.RENAME_MISMATCHED,
+                    scope = SavedContactsRenameScope.ALL_SAVED,
+                    runBatchNow = true,
+                    onBatchResult = { showBatchRenameResultToast(it) }
+                )
+            },
+            onRenameIncomingOnly = {
+                pendingPrefixPolicyPrompt = null
+                viewModel.applyPrefixNamingChoice(
+                    mode = ExistingContactsNamingMode.RENAME_MISMATCHED,
+                    scope = SavedContactsRenameScope.INCOMING_ONLY,
+                    runBatchNow = false
+                )
+                Toast.makeText(
+                    context,
+                    trText(
+                        appLanguage,
+                        "سيتم تغيير الأسماء المحفوظة المخالفة فقط للجهات التي تراسلك أو تتصل بك من جديد",
+                        "Mismatched saved contacts will be renamed only when they message or call again"
+                    ),
+                    Toast.LENGTH_LONG
+                ).show()
+            },
+            onKeepNewOnly = {
+                pendingPrefixPolicyPrompt = null
+                viewModel.applyPrefixNamingChoice(
+                    mode = ExistingContactsNamingMode.NEW_ONLY,
+                    scope = savedContactsRenameScope,
+                    runBatchNow = false
+                )
+                Toast.makeText(
+                    context,
+                    trText(
+                        appLanguage,
+                        "تم ضبط الحفظ للجهات الجديدة غير المحفوظة فقط",
+                        "Configured for new unsaved contacts only"
+                    ),
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDismiss = {
+                pendingPrefixPolicyPrompt = null
+            }
+        )
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -2698,6 +2783,7 @@ fun SettingsScreen(
                             FilterChip(
                                 selected = isSelected,
                                 onClick = {
+                                    val previousPrefix = contactPrefix.trim()
                                     prefixInput = preset
                                     val saved = viewModel.updateContactNamePrefix(preset)
                                     Toast.makeText(
@@ -2709,6 +2795,9 @@ fun SettingsScreen(
                                         ),
                                         Toast.LENGTH_SHORT
                                     ).show()
+                                    if (saved != previousPrefix) {
+                                        pendingPrefixPolicyPrompt = saved
+                                    }
                                 },
                                 label = {
                                     Text(
@@ -2782,6 +2871,7 @@ fun SettingsScreen(
 
                     Button(
                         onClick = {
+                            val previousPrefix = contactPrefix.trim()
                             val saved = viewModel.updateContactNamePrefix(prefixInput)
                             prefixInput = saved
                             Toast.makeText(
@@ -2793,6 +2883,9 @@ fun SettingsScreen(
                                 ),
                                 Toast.LENGTH_SHORT
                             ).show()
+                            if (saved != previousPrefix) {
+                                pendingPrefixPolicyPrompt = saved
+                            }
                         },
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
@@ -2984,71 +3077,17 @@ fun SettingsScreen(
                     }
 
                     AnimatedVisibility(visible = isRenameMismatched) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Button(
-                                onClick = {
-                                    viewModel.renameMismatchedSavedContactsNow { result ->
-                                        val message = when (result.status) {
-                                            RenameMismatchedStatus.MISSING_PERMISSIONS -> trText(
-                                                appLanguage,
-                                                "يرجى منح صلاحيات قراءة وتعديل جهات الاتصال أولاً",
-                                                "Please grant Contacts read/write permissions first"
-                                            )
-                                            RenameMismatchedStatus.QUOTA_REACHED -> trText(
-                                                appLanguage,
-                                                "تمت إعادة تسمية ${result.renamedCount} جهة وتوقف عند بلوغ حد الباقة",
-                                                "Renamed ${result.renamedCount} contacts before reaching plan limit"
-                                            )
-                                            RenameMismatchedStatus.SUCCESS -> if (result.renamedCount > 0) {
-                                                trText(
-                                                    appLanguage,
-                                                    "تمت إعادة تسمية ${result.renamedCount} جهة اتصال مخالفة للصيغة",
-                                                    "Renamed ${result.renamedCount} mismatched contacts to app format"
-                                                )
-                                            } else {
-                                                trText(
-                                                    appLanguage,
-                                                    "جميع الأرقام المحفوظة تطابق الصيغة الحالية بالفعل",
-                                                    "All saved contacts already match the app format"
-                                                )
-                                            }
-                                        }
-                                        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-                                    }
-                                },
-                                enabled = !isRenamingMismatched,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .testTag("rename_mismatched_contacts_now_button")
-                            ) {
-                                if (isRenamingMismatched) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(18.dp),
-                                        strokeWidth = 2.dp,
-                                        color = MaterialTheme.colorScheme.onPrimary
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Default.Edit,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                        SavedContactsRenameScopeSection(
+                            contactPrefix = contactPrefix,
+                            selectedScope = savedContactsRenameScope,
+                            isRenamingMismatched = isRenamingMismatched,
+                            onSelectScope = { viewModel.setSavedContactsRenameScope(it) },
+                            onRenameNowClick = {
+                                viewModel.renameMismatchedSavedContactsNow { result ->
+                                    showBatchRenameResultToast(result)
                                 }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = if (isRenamingMismatched) {
-                                        tr("جارٍ الفحص وإعادة التسمية...", "Scanning & Renaming...")
-                                    } else {
-                                        tr("فحص وإعادة تسمية الجهات المخالفة الآن", "Scan & Rename Mismatched Contacts Now")
-                                    },
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp
-                                )
                             }
-                        }
+                        )
                     }
                 }
             }
@@ -3320,6 +3359,420 @@ fun SettingsScreen(
                             color = MaterialTheme.colorScheme.primary
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SavedContactsRenameScopeSection(
+    contactPrefix: String,
+    selectedScope: SavedContactsRenameScope,
+    isRenamingMismatched: Boolean,
+    onSelectScope: (SavedContactsRenameScope) -> Unit,
+    onRenameNowClick: () -> Unit
+) {
+    val isAllSaved = selectedScope == SavedContactsRenameScope.ALL_SAVED
+    val isIncomingOnly = selectedScope == SavedContactsRenameScope.INCOMING_ONLY
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Spacer(modifier = Modifier.height(12.dp))
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Text(
+            text = tr("نطاق تغيير الأسماء المحفوظة:", "Saved Contacts Rename Scope:"),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = if (isAllSaved) {
+                MaterialTheme.colorScheme.secondary.copy(alpha = 0.08f)
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .border(
+                    width = if (isAllSaved) 1.5.dp else 1.dp,
+                    color = if (isAllSaved) {
+                        MaterialTheme.colorScheme.secondary
+                    } else {
+                        Color.Gray.copy(alpha = 0.25f)
+                    },
+                    shape = RoundedCornerShape(12.dp)
+                )
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { onSelectScope(SavedContactsRenameScope.ALL_SAVED) }
+                .testTag("rename_scope_all_saved")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(
+                    selected = isAllSaved,
+                    onClick = { onSelectScope(SavedContactsRenameScope.ALL_SAVED) }
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = tr("تغيير الأسماء المحفوظة", "Rename all saved contacts"),
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        text = tr(
+                            "إعادة تسمية جميع الأرقام المحفوظة المخالفة للصيغة ($contactPrefix #) بالإضافة إلى أي تواصل جديد.",
+                            "Rename all existing saved contacts differing from ($contactPrefix #) plus any new messages or calls."
+                        ),
+                        fontSize = 11.sp,
+                        color = Color.Gray
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = if (isIncomingOnly) {
+                MaterialTheme.colorScheme.secondary.copy(alpha = 0.08f)
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .border(
+                    width = if (isIncomingOnly) 1.5.dp else 1.dp,
+                    color = if (isIncomingOnly) {
+                        MaterialTheme.colorScheme.secondary
+                    } else {
+                        Color.Gray.copy(alpha = 0.25f)
+                    },
+                    shape = RoundedCornerShape(12.dp)
+                )
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { onSelectScope(SavedContactsRenameScope.INCOMING_ONLY) }
+                .testTag("rename_scope_incoming_only")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(
+                    selected = isIncomingOnly,
+                    onClick = { onSelectScope(SavedContactsRenameScope.INCOMING_ONLY) }
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = tr("فقط التي تراسلني من جديد", "Only contacts who message me again"),
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        text = tr(
+                            "الإبقاء على دليل الهاتف كما هو دون مسح جماعي، وتغيير اسم الجهة المحفوظة فقط عندما تراسلك أو تتصل بك من جديد.",
+                            "Keep the phonebook untouched without bulk changes; rename a saved contact only when they message or call again."
+                        ),
+                        fontSize = 11.sp,
+                        color = Color.Gray
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (isAllSaved) {
+            Button(
+                onClick = onRenameNowClick,
+                enabled = !isRenamingMismatched,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("rename_mismatched_contacts_now_button")
+            ) {
+                if (isRenamingMismatched) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isRenamingMismatched) {
+                        tr("جارٍ الفحص وإعادة التسمية...", "Scanning & Renaming...")
+                    } else {
+                        tr("فحص وإعادة تسمية الجهات المخالفة الآن", "Scan & Rename Mismatched Contacts Now")
+                    },
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
+            }
+        } else {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("rename_scope_incoming_only_badge")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MarkChatRead,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = tr(
+                            "مفعّل: لن يتم تعديل بقية الأرقام المحفوظة دفعة واحدة، وإنما تُحدَّث تسمية الجهة المخالفة عند مراسلتها أو اتصالها بك من جديد فقط.",
+                            "Active: existing contacts will not be bulk-renamed; only contacts messaging or calling again will be renamed if mismatched."
+                        ),
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PrefixChangedNamingPolicyDialog(
+    newPrefix: String,
+    onRenameAllSaved: () -> Unit,
+    onRenameIncomingOnly: () -> Unit,
+    onKeepNewOnly: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("prefix_changed_policy_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Badge,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = tr("تم تغيير الصيغة الثابتة للحفظ", "Fixed Naming Format Updated"),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp
+                        )
+                        Text(
+                            text = tr("الصيغة الجديدة: $newPrefix #", "New format: $newPrefix #"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Text(
+                    text = tr(
+                        "اختر كيف تريد التعامل مع الأسماء المحفوظة مسبقاً عند تطبيق الصيغة الجديدة:",
+                        "Choose how existing saved contacts should be handled with the new format:"
+                    ),
+                    fontSize = 12.sp,
+                    color = Color.Gray
+                )
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .border(
+                            width = 1.2.dp,
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onRenameAllSaved)
+                        .testTag("prefix_dialog_rename_all_saved")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Sync,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("تغيير الأسماء المحفوظة", "Rename all saved contacts"),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "فحص وتحديث جميع الأرقام المحفوظة المخالفة للصيغة ($newPrefix #) الآن وتعديل أي تواصل جديد.",
+                                    "Scan and rename all saved contacts differing from ($newPrefix #) now, plus any new interactions."
+                                ),
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.08f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .border(
+                            width = 1.2.dp,
+                            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onRenameIncomingOnly)
+                        .testTag("prefix_dialog_rename_incoming_only")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MarkChatRead,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("فقط التي تراسلني من جديد", "Only contacts who message me again"),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "عدم تغيير بقية الأرقام المحفوظة الآن، وإعادة تسمية الجهة المخالفة فقط عندما تراسلك أو تتصل بك من جديد.",
+                                    "Keep existing contacts untouched now; rename a saved mismatched contact only when they message or call again."
+                                ),
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .border(
+                            width = 1.dp,
+                            color = Color.Gray.copy(alpha = 0.3f),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onKeepNewOnly)
+                        .testTag("prefix_dialog_new_only")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PersonAdd,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("الجهات الجديدة غير المحفوظة فقط", "New unsaved contacts only"),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "الإبقاء على أسماء الأرقام المحفوظة مسبقاً كما هي دون تغيير.",
+                                    "Leave all existing saved contact names untouched."
+                                ),
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .align(Alignment.End)
+                        .heightIn(min = 48.dp)
+                        .testTag("prefix_dialog_dismiss_button")
+                ) {
+                    Text(tr("إغلاق دون تغيير السياسة", "Keep current policy"))
                 }
             }
         }

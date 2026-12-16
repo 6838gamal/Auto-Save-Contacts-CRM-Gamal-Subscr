@@ -25,6 +25,9 @@ object AppPreferences {
     private const val KEY_LANGUAGE = "app_language"
     private const val KEY_CONTACT_PREFIX = "contact_name_prefix"
     private const val KEY_EXISTING_CONTACTS_NAMING_MODE = "existing_contacts_naming_mode"
+    private const val KEY_BOUND_RECOVERY_CONTACT = "bound_recovery_contact"
+    private const val KEY_BOUND_RECOVERY_TYPE = "bound_recovery_type"
+    private const val KEY_STARTUP_ACCOUNT_PROMPT_DISMISSED = "startup_account_prompt_dismissed"
 
     const val DEFAULT_CONTACT_PREFIX = "عميل"
     const val DEFAULT_CONTACT_PREFIX_EN = "Client"
@@ -135,5 +138,55 @@ object AppPreferences {
     ): ExistingContactsNamingMode {
         prefs(context).edit().putString(KEY_EXISTING_CONTACTS_NAMING_MODE, mode.key).apply()
         return mode
+    }
+
+    fun getBoundRecoveryContact(context: Context): String? {
+        val raw = prefs(context).getString(KEY_BOUND_RECOVERY_CONTACT, null)?.trim()
+        val type = prefs(context).getString(KEY_BOUND_RECOVERY_TYPE, null)?.trim()
+        return raw?.takeIf { SubscriptionConstants.isValidBoundAccountId(it, type) }
+    }
+
+    fun getBoundRecoveryContactType(context: Context): String? {
+        if (getBoundRecoveryContact(context) == null) return null
+        return prefs(context).getString(KEY_BOUND_RECOVERY_TYPE, null)?.trim()
+            ?.takeIf { it.isNotBlank() && !it.equals(SubscriptionConstants.ACCOUNT_TYPE_PENDING, ignoreCase = true) }
+    }
+
+    fun hasBoundRecoveryContact(context: Context): Boolean = getBoundRecoveryContact(context) != null
+
+    fun setBoundRecoveryContact(
+        context: Context,
+        contact: String?,
+        accountType: String? = null
+    ): String? {
+        val clean = contact?.trim()?.takeIf {
+            SubscriptionConstants.isValidBoundAccountId(it, accountType)
+        } ?: return null
+        val resolvedType = accountType?.trim()?.takeIf {
+            it.isNotBlank() && !it.equals(SubscriptionConstants.ACCOUNT_TYPE_PENDING, ignoreCase = true)
+        } ?: if (clean.contains('@')) {
+            SubscriptionConstants.ACCOUNT_TYPE_EMAIL
+        } else {
+            SubscriptionConstants.ACCOUNT_TYPE_PHONE
+        }
+        prefs(context).edit()
+            .putString(KEY_BOUND_RECOVERY_CONTACT, clean)
+            .putString(KEY_BOUND_RECOVERY_TYPE, resolvedType)
+            .apply()
+        return clean
+    }
+
+    fun clearBoundRecoveryContact(context: Context) {
+        prefs(context).edit()
+            .remove(KEY_BOUND_RECOVERY_CONTACT)
+            .remove(KEY_BOUND_RECOVERY_TYPE)
+            .apply()
+    }
+
+    fun isStartupAccountPromptDismissed(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_STARTUP_ACCOUNT_PROMPT_DISMISSED, false)
+
+    fun setStartupAccountPromptDismissed(context: Context, dismissed: Boolean) {
+        prefs(context).edit().putBoolean(KEY_STARTUP_ACCOUNT_PROMPT_DISMISSED, dismissed).apply()
     }
 }

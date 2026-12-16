@@ -16,6 +16,12 @@ data class NormalizedAccountIdentity(
     val accountType: String
 )
 
+data class CountryCallingCode(
+    val dialCode: String,
+    val nameAr: String,
+    val nameEn: String
+)
+
 object SubscriptionConstants {
     // Support WhatsApp number in international digits format (no leading +)
     const val SUPPORT_WHATSAPP_PHONE = "967774440982"
@@ -32,6 +38,30 @@ object SubscriptionConstants {
 
     const val NETWORK_EVENT_RATE_LIMIT_MS = 60L * 60_000L // Max once per hour
     const val CLOCK_TAMPER_TOLERANCE_MS = 5L * 60_000L // 5 minutes backward jump
+
+    val COMMON_COUNTRY_CODES: List<CountryCallingCode> = listOf(
+        CountryCallingCode("+967", "اليمن", "Yemen"),
+        CountryCallingCode("+966", "السعودية", "Saudi Arabia"),
+        CountryCallingCode("+971", "الإمارات", "UAE"),
+        CountryCallingCode("+974", "قطر", "Qatar"),
+        CountryCallingCode("+965", "الكويت", "Kuwait"),
+        CountryCallingCode("+968", "عُمان", "Oman"),
+        CountryCallingCode("+973", "البحرين", "Bahrain"),
+        CountryCallingCode("+962", "الأردن", "Jordan"),
+        CountryCallingCode("+20", "مصر", "Egypt"),
+        CountryCallingCode("+964", "العراق", "Iraq"),
+        CountryCallingCode("+970", "فلسطين", "Palestine"),
+        CountryCallingCode("+961", "لبنان", "Lebanon"),
+        CountryCallingCode("+963", "سوريا", "Syria"),
+        CountryCallingCode("+249", "السودان", "Sudan"),
+        CountryCallingCode("+218", "ليبيا", "Libya"),
+        CountryCallingCode("+212", "المغرب", "Morocco"),
+        CountryCallingCode("+213", "الجزائر", "Algeria"),
+        CountryCallingCode("+216", "تونس", "Tunisia"),
+        CountryCallingCode("+90", "تركيا", "Turkey"),
+        CountryCallingCode("+1", "أمريكا / كندا", "USA / Canada"),
+        CountryCallingCode("+44", "بريطانيا", "UK")
+    )
 
     // Application salt combined with recovery secrets before SHA-256 hashing
     private const val RECOVERY_SECRET_SALT = "GamalCRM::AutoSave::RecoverySalt::v5#967"
@@ -98,6 +128,17 @@ object SubscriptionConstants {
         }
     }
 
+    fun isValidBoundAccountId(
+        accountId: String?,
+        accountType: String? = null
+    ): Boolean {
+        val trimmed = accountId?.trim()?.takeIf { it.isNotBlank() } ?: return false
+        if (accountType.equals(ACCOUNT_TYPE_PENDING, ignoreCase = true)) return false
+        if (trimmed.equals(ACCOUNT_TYPE_PENDING, ignoreCase = true)) return false
+        if (trimmed.startsWith("USR-", ignoreCase = true)) return false
+        return true
+    }
+
     /**
      * Supports email, phone, or both (separated by ',' or '|').
      * Returns null if input is blank or malformed.
@@ -157,6 +198,55 @@ object SubscriptionConstants {
         if (cleanedDigits.length < 7 || cleanedDigits.length > 16) return null
         val normalized = PhoneNumberUtils.normalize(raw)
         return normalized.takeIf { it.length >= 7 } ?: cleanedDigits
+    }
+
+    fun normalizeCountryCodeOrNull(rawCountryCode: String): String? {
+        var digits = PhoneNumberUtils.cleanNumber(rawCountryCode.trim())
+        while (digits.startsWith("00") && digits.length > 2) {
+            digits = digits.substring(2)
+        }
+        digits = digits.trimStart('0')
+        if (digits.length !in 1..4) return null
+        return "+$digits"
+    }
+
+    fun normalizePhoneWithCountryCodeOrNull(
+        rawCountryCode: String,
+        rawLocalPhone: String
+    ): String? {
+        val normalizedCode = normalizeCountryCodeOrNull(rawCountryCode) ?: return null
+        val codeDigits = normalizedCode.removePrefix("+")
+        val trimmedLocal = rawLocalPhone.trim()
+        // Reject accidentally pasted full '+' international number in local field if it mismatches country code,
+        // or if local field starts with '+' without matching country code structure
+        var localDigits = PhoneNumberUtils.cleanNumber(trimmedLocal)
+        if (trimmedLocal.startsWith("+") && localDigits.startsWith(codeDigits)) {
+            localDigits = localDigits.removePrefix(codeDigits)
+        } else if (localDigits.startsWith("00$codeDigits") && localDigits.length >= codeDigits.length + 8) {
+            localDigits = localDigits.removePrefix("00$codeDigits")
+        }
+        while (localDigits.startsWith("0") && localDigits.length >= 8) {
+            localDigits = localDigits.substring(1)
+        }
+        if (localDigits.length !in 6..12) return null
+        val combinedDigits = "$codeDigits$localDigits"
+        if (combinedDigits.length !in 8..15) return null
+        return "+$combinedDigits"
+    }
+
+    fun parseRecoveryContactWithCountryCode(
+        isEmailMode: Boolean,
+        emailInput: String,
+        countryCodeInput: String,
+        phoneInput: String
+    ): NormalizedAccountIdentity? {
+        return if (isEmailMode) {
+            val email = normalizeEmailOrNull(emailInput) ?: return null
+            NormalizedAccountIdentity(email, ACCOUNT_TYPE_EMAIL)
+        } else {
+            val phoneWithCode = normalizePhoneWithCountryCodeOrNull(countryCodeInput, phoneInput) ?: return null
+            NormalizedAccountIdentity(phoneWithCode, ACCOUNT_TYPE_PHONE)
+        }
     }
 
     fun formatTimestamp(millis: Long): String {

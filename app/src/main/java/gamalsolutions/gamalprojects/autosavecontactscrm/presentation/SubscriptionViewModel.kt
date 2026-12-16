@@ -12,6 +12,7 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.database.AppDatabase
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.DatabaseBackupHelper
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.SubscriptionAuditLogEntity
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.UserDeviceProfileEntity
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.AppPreferences
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserIdentityManager
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.UserNetworkSnapshot
@@ -23,6 +24,7 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.MigrationBi
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ReactivationResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RestoreAccountResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ReviewRequestResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.StartupAccountBindingResult
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.StorageIntegrityReport
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.SubscriptionRepository
 import kotlinx.coroutines.Dispatchers
@@ -134,6 +136,49 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
 
     private val _migrationError = MutableStateFlow<String?>(null)
     val migrationError: StateFlow<String?> = _migrationError.asStateFlow()
+
+    private val _localBoundContact = MutableStateFlow(AppPreferences.getBoundRecoveryContact(application))
+    private val _startupAccountPromptDismissed = MutableStateFlow(
+        AppPreferences.isStartupAccountPromptDismissed(application)
+    )
+    val startupAccountPromptDismissed: StateFlow<Boolean> = _startupAccountPromptDismissed.asStateFlow()
+
+    val boundRecoveryContact: StateFlow<String?> = combine(
+        _localBoundContact,
+        currentProfile
+    ) { localSaved, profile ->
+        localSaved?.takeIf { SubscriptionConstants.isValidBoundAccountId(it) }
+            ?: profile?.accountId?.takeIf {
+                SubscriptionConstants.isValidBoundAccountId(it, profile.accountType)
+            }
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        AppPreferences.getBoundRecoveryContact(application)
+    )
+
+    val shouldShowStartupAccountPrompt: StateFlow<Boolean> = combine(
+        boundRecoveryContact,
+        _startupAccountPromptDismissed,
+        needsAccountMigrationPrompt,
+        _pendingRecoverySecretDialog
+    ) { boundContact, dismissed, needsMigration, pendingSecret ->
+        boundContact == null &&
+            !dismissed &&
+            !needsMigration &&
+            pendingSecret == null
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        AppPreferences.getBoundRecoveryContact(application) == null &&
+            !AppPreferences.isStartupAccountPromptDismissed(application)
+    )
+
+    private val _isSubmittingStartupAccount = MutableStateFlow(false)
+    val isSubmittingStartupAccount: StateFlow<Boolean> = _isSubmittingStartupAccount.asStateFlow()
+
+    private val _startupAccountError = MutableStateFlow<String?>(null)
+    val startupAccountError: StateFlow<String?> = _startupAccountError.asStateFlow()
 
     private val _isCheckingStorageIntegrity = MutableStateFlow(false)
     val isCheckingStorageIntegrity: StateFlow<Boolean> = _isCheckingStorageIntegrity.asStateFlow()
@@ -363,6 +408,10 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
                     rawAccountInput = explicitAccount
                 )
                 _identitySnapshot.value = UserIdentityManager.getCachedSnapshot(getApplication())
+                val syncedBound = repo.syncBoundAccountPrefFromProfile(getApplication())
+                if (syncedBound != null) {
+                    _localBoundContact.value = syncedBound
+                }
                 _activeSubscription.value = outcome.activeInfo
                 _freeAccessState.value = outcome.freeAccessState
                 _dbConnectionStatus.value = outcome.dbStatus
@@ -419,6 +468,10 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
                         _initialSyncCompleted.first { it }
                     }
                 }
+                val syncedBound = repo.syncBoundAccountPrefFromProfile(getApplication())
+                if (syncedBound != null) {
+                    _localBoundContact.value = syncedBound
+                }
                 val quick = repo.checkLocalAccessQuick(getApplication())
                 _activeSubscription.value = quick.activeInfo
                 _freeAccessState.value = quick.freeAccessState
@@ -470,6 +523,11 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
                         _isExplicitlyLocked.value = false
                         _gateError.value = null
                         _isConnectionError.value = false
+                        if (!result.accountId.isNullOrBlank() &&
+                            SubscriptionConstants.isValidBoundAccountId(result.accountId, result.accountType)
+                        ) {
+                            _localBoundContact.value = result.accountId
+                        }
                         if (repo.isDatabaseConfigured()) {
                             _dbConnectionStatus.value = DbConnectionStatus.Connected("متصل")
                         }
@@ -517,6 +575,7 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
                 when (val result = repo.completeExistingUserMigration(getApplication(), accountInput)) {
                     is MigrationBindingResult.Success -> {
                         _migrationError.value = null
+                        _localBoundContact.value = result.accountId
                         _pendingRecoverySecretDialog.value = result.generatedRecoverySecret
                     }
                     is MigrationBindingResult.Failed -> {
@@ -525,6 +584,54 @@ class SubscriptionViewModel(application: Application) : AndroidViewModel(applica
                 }
             } finally {
                 _isSubmittingMigration.value = false
+            }
+        }
+    }
+
+    fun clearStartupAccountError() {
+        _startupAccountError.value = null
+    }
+
+    fun dismissStartupAccountPromptForever() {
+        AppPreferences.setStartupAccountPromptDismissed(getApplication(), true)
+        _startupAccountPromptDismissed.value = true
+        _startupAccountError.value = null
+    }
+
+    fun submitStartupRecoveryAccount(
+        isEmailMode: Boolean,
+        emailInput: String,
+        countryCodeInput: String,
+        phoneInput: String,
+        onSaved: ((syncedToServer: Boolean) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            _isSubmittingStartupAccount.value = true
+            _startupAccountError.value = null
+            try {
+                when (
+                    val result = repo.bindStartupRecoveryAccount(
+                        context = getApplication(),
+                        isEmailMode = isEmailMode,
+                        emailInput = emailInput,
+                        countryCodeInput = countryCodeInput,
+                        phoneInput = phoneInput
+                    )
+                ) {
+                    is StartupAccountBindingResult.Success -> {
+                        _startupAccountError.value = null
+                        _localBoundContact.value = result.accountId
+                        if (!result.generatedRecoverySecret.isNullOrBlank()) {
+                            _pendingRecoverySecretDialog.value = result.generatedRecoverySecret
+                        }
+                        onSaved?.invoke(result.syncedToServer)
+                    }
+                    is StartupAccountBindingResult.Failed -> {
+                        _startupAccountError.value = result.reason
+                    }
+                }
+            } finally {
+                _isSubmittingStartupAccount.value = false
             }
         }
     }

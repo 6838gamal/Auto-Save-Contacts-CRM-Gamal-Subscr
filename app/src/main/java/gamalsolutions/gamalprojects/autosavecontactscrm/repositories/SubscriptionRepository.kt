@@ -8,6 +8,7 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.database.SettingEntity
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.SubscriptionAuditLogEntity
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.SubscriptionCodeEntity
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.UserDeviceProfileEntity
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.AppPreferences
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ClockTamperingGuard
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SecureRecoveryStore
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants
@@ -106,6 +107,17 @@ sealed class MigrationBindingResult {
     ) : MigrationBindingResult()
 
     data class Failed(val reason: String) : MigrationBindingResult()
+}
+
+sealed class StartupAccountBindingResult {
+    data class Success(
+        val accountId: String,
+        val accountType: String,
+        val generatedRecoverySecret: String?,
+        val syncedToServer: Boolean
+    ) : StartupAccountBindingResult()
+
+    data class Failed(val reason: String) : StartupAccountBindingResult()
 }
 
 enum class SubscriptionPlanTier(
@@ -440,11 +452,32 @@ class SubscriptionRepository(
         userId: String,
         context: Context? = null
     ): AccountRequestFields {
-        val prof = profileDao.findByCurrentOrOriginalUserId(userId) ?: return AccountRequestFields(
-            recoverySecretHash = context?.let { SecureRecoveryStore.loadRecoveryHash(it, userId, null) }
-        )
+        val prof = profileDao.findByCurrentOrOriginalUserId(userId)
+        val localPrefContact = context?.let { AppPreferences.getBoundRecoveryContact(it) }
+        val localPrefType = context?.let { AppPreferences.getBoundRecoveryContactType(it) }
+        if (prof == null) {
+            val vaultHash = context?.let { SecureRecoveryStore.loadRecoveryHash(it, userId, localPrefContact) }
+            return if (localPrefContact != null) {
+                extractAccountRequestFields(
+                    rawAccountId = localPrefContact,
+                    rawAccountType = localPrefType,
+                    recoverySecretHash = vaultHash
+                )
+            } else {
+                AccountRequestFields(recoverySecretHash = vaultHash)
+            }
+        }
         val safeHash = resolveEffectiveRecoveryHash(context, userId, profile = prof)
         if (prof.accountType == SubscriptionConstants.ACCOUNT_TYPE_PENDING) {
+            if (localPrefContact != null) {
+                return extractAccountRequestFields(
+                    rawAccountId = localPrefContact,
+                    rawAccountType = localPrefType,
+                    recoverySecretHash = safeHash,
+                    accountStatus = prof.accountStatus.takeIf { it.isNotBlank() },
+                    restoreCount = prof.restoreCount
+                )
+            }
             return AccountRequestFields(
                 recoverySecretHash = safeHash,
                 accountStatus = prof.accountStatus.takeIf { it.isNotBlank() },
@@ -1723,6 +1756,9 @@ class SubscriptionRepository(
                                         recoverySecretHash = mergedHash,
                                         updatedAt = maxOf(prof.lastSeenAt, timeProvider.wallClock())
                                     )
+                                }
+                                if (SubscriptionConstants.isValidBoundAccountId(mergedId, mergedType)) {
+                                    AppPreferences.setBoundRecoveryContact(context, mergedId, mergedType)
                                 }
                             }
                         }
@@ -3017,10 +3053,225 @@ class SubscriptionRepository(
             }
         }
 
+        AppPreferences.setBoundRecoveryContact(context, parsed.accountId, parsed.accountType)
+
         MigrationBindingResult.Success(
             accountId = parsed.accountId,
             accountType = parsed.accountType,
             generatedRecoverySecret = secret
+        )
+    }
+
+    suspend fun syncBoundAccountPrefFromProfile(context: Context): String? = withContext(Dispatchers.IO) {
+        val existingPref = AppPreferences.getBoundRecoveryContact(context)
+        if (existingPref != null) return@withContext existingPref
+        val snapshot = UserIdentityManager.getCachedSnapshot(context, nowMillis = timeProvider.wallClock())
+        val prof = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
+            ?: profileDao.getProfile(snapshot.userId)
+        val profAccount = prof?.accountId?.takeIf {
+            SubscriptionConstants.isValidBoundAccountId(it, prof.accountType)
+        }
+        if (profAccount != null) {
+            return@withContext AppPreferences.setBoundRecoveryContact(context, profAccount, prof.accountType)
+        }
+        null
+    }
+
+    /**
+     * Binds an email or mobile number (with mandatory country calling code) locally for account security
+     * and recovery, generates a recovery secret if not already present, and syncs to the backend if reachable.
+     * Once saved, the bound contact cannot be modified from this path.
+     */
+    suspend fun bindStartupRecoveryAccount(
+        context: Context,
+        isEmailMode: Boolean,
+        emailInput: String,
+        countryCodeInput: String,
+        phoneInput: String
+    ): StartupAccountBindingResult = withContext(Dispatchers.IO) {
+        val alreadyBoundPref = AppPreferences.getBoundRecoveryContact(context)
+        if (alreadyBoundPref != null) {
+            return@withContext StartupAccountBindingResult.Failed(
+                "تم حفظ البريد الإلكتروني أو رقم الجوال مسبقاً ولا يمكن تعديله."
+            )
+        }
+
+        val parsed = SubscriptionConstants.parseRecoveryContactWithCountryCode(
+            isEmailMode = isEmailMode,
+            emailInput = emailInput,
+            countryCodeInput = countryCodeInput,
+            phoneInput = phoneInput
+        ) ?: return@withContext StartupAccountBindingResult.Failed(
+            if (isEmailMode) {
+                "يرجى إدخال بريد إلكتروني صحيح."
+            } else {
+                "يرجى إدخال مفتاح الدولة ورقم جوال صحيح."
+            }
+        )
+
+        val now = timeProvider.wallClock()
+        val snapshot = UserIdentityManager.fetchPublicNetworkInfo(context, db, nowMillis = now)
+        upsertUserProfile(snapshot, activeCode = null)
+        val profile = profileDao.findByCurrentOrOriginalUserId(snapshot.userId)
+            ?: profileDao.getProfile(snapshot.userId)
+            ?: return@withContext StartupAccountBindingResult.Failed("تعذر تحديد ملف الجهاز الحالي.")
+
+        if (SubscriptionConstants.isValidBoundAccountId(profile.accountId, profile.accountType)) {
+            val saved = AppPreferences.setBoundRecoveryContact(context, profile.accountId, profile.accountType)
+            if (saved != null) {
+                return@withContext StartupAccountBindingResult.Failed(
+                    "تم حفظ البريد الإلكتروني أو رقم الجوال مسبقاً ولا يمكن تعديله."
+                )
+            }
+        }
+
+        val existingOwner = profileDao.findByAccountId(parsed.accountId)
+        if (existingOwner != null &&
+            existingOwner.userId != profile.userId &&
+            existingOwner.currentUserId != snapshot.userId
+        ) {
+            return@withContext StartupAccountBindingResult.Failed("هذا البريد الإلكتروني أو الرقم مرتبط بحساب آخر.")
+        }
+
+        val activeCodeKey = profile.activeCode?.takeIf { it.isNotBlank() }
+            ?: settingDao.getSetting(KEY_ACTIVE_CODE)?.value?.trim()?.uppercase()
+        val existingHash = resolveEffectiveRecoveryHash(
+            context = context,
+            userId = snapshot.userId,
+            profile = profile
+        )
+        val generatedSecret = if (existingHash.isNullOrBlank()) {
+            SubscriptionConstants.generateRecoverySecret()
+        } else {
+            null
+        }
+        val effectiveHash = existingHash ?: SubscriptionConstants.hashRecoverySecret(generatedSecret!!)
+
+        var syncedToServer = false
+        val api = resolveApiService()
+        if (api != null) {
+            val totalContacts = contactDao.getContactsCountSync()
+            val freeState = getFreeAccessStateSync()
+            val (authHeader, apiKeyHeader) = resolveAuthHeaders()
+            val acctFields = extractAccountRequestFields(
+                rawAccountId = parsed.accountId,
+                rawAccountType = parsed.accountType,
+                recoverySecretHash = effectiveHash,
+                accountStatus = profile.accountStatus,
+                restoreCount = profile.restoreCount
+            )
+            val timing = computeSubscriptionTimingTelemetry(
+                userId = snapshot.userId,
+                activeCode = activeCodeKey,
+                nowMillis = now,
+                defaultZeroElapsedOnInit = !activeCodeKey.isNullOrBlank()
+            )
+            try {
+                val resp = api.connectAndSyncUser(
+                    authorization = authHeader,
+                    apiKey = apiKeyHeader,
+                    request = SubscriptionConnectRequest(
+                        userId = snapshot.userId,
+                        deviceId = UserIdentityManager.getImmutableDeviceId(snapshot),
+                        androidId = snapshot.androidId,
+                        installUuid = snapshot.installUuid,
+                        publicIp = snapshot.publicIp,
+                        localIp = snapshot.localIp,
+                        locationInfo = snapshot.locationInfo,
+                        deviceModel = snapshot.deviceModel,
+                        osVersion = snapshot.osVersion,
+                        networkType = snapshot.networkType,
+                        savedContactsCount = totalContacts,
+                        currentlySavedCount = totalContacts,
+                        deletedContactsCount = freeState.deletedContacts,
+                        freeContactsUsed = freeState.usedContacts,
+                        freeContactsLimit = freeState.limit,
+                        freeTierExhausted = freeState.isExhausted,
+                        planType = if (!activeCodeKey.isNullOrBlank()) "SUBSCRIBED" else if (freeState.isExhausted) "FREE_EXHAUSTED" else "FREE",
+                        activeCode = activeCodeKey,
+                        elapsedMinutes = timing.elapsedMinutes,
+                        elapsedSeconds = timing.elapsedSeconds,
+                        remainingMinutes = timing.remainingMinutes,
+                        remainingSeconds = timing.remainingSeconds,
+                        subscriptionStartedAt = timing.startedAt,
+                        subscriptionExpiresAt = timing.expiresAt,
+                        accountId = acctFields.accountId,
+                        boundAccountId = acctFields.accountId,
+                        accountType = acctFields.accountType,
+                        email = acctFields.email,
+                        phone = acctFields.phone,
+                        recoverySecretHash = effectiveHash,
+                        accountStatus = profile.accountStatus,
+                        restoreCount = profile.restoreCount
+                    )
+                )
+                if (resp.isSuccessful) {
+                    val body = resp.body()?.unwrapped()
+                    if (body != null && (body.success == false || body.ok == false ||
+                            body.doesEnteredAccountMismatchServer(parsed.accountId, parsed.accountType))
+                    ) {
+                        val errMsg = body.resolvedErrorMessage().ifBlank {
+                            "تعذر ربط هذا البريد الإلكتروني أو الرقم بالحساب."
+                        }
+                        return@withContext StartupAccountBindingResult.Failed(errMsg)
+                    }
+                    syncedToServer = true
+                    settingDao.insertSetting(SettingEntity(KEY_PENDING_TELEMETRY_SYNC, "0"))
+                } else if (resp.code() in listOf(400, 403, 409, 422)) {
+                    val errStr = resp.errorBody()?.string()
+                    val serverMsg = extractErrorMessage(errStr)
+                        ?: "هذا البريد الإلكتروني أو الرقم غير مقبول أو مرتبط بحساب آخر."
+                    return@withContext StartupAccountBindingResult.Failed(serverMsg)
+                } else {
+                    settingDao.insertSetting(SettingEntity(KEY_PENDING_TELEMETRY_SYNC, "1"))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                settingDao.insertSetting(SettingEntity(KEY_PENDING_TELEMETRY_SYNC, "1"))
+            }
+        }
+
+        AppPreferences.setBoundRecoveryContact(context, parsed.accountId, parsed.accountType)
+        SecureRecoveryStore.saveRecoveryHash(context, snapshot.userId, parsed.accountId, effectiveHash)
+
+        recordManager.recordEvent(
+            event = SubscriptionEvent.AccountCreated(
+                accountId = parsed.accountId,
+                accountType = parsed.accountType,
+                userId = snapshot.userId,
+                code = activeCodeKey.orEmpty(),
+                ipAddress = snapshot.publicIp,
+                deviceModel = snapshot.deviceModel,
+                message = "تم حفظ وسيلة استعادة الحساب محلياً وتأمينها"
+            ),
+            nowMillis = now,
+            targetProfileUserId = profile.userId
+        ) { existing ->
+            existing.copy(
+                accountId = parsed.accountId,
+                accountType = parsed.accountType,
+                recoverySecretHash = effectiveHash,
+                lastSeenAt = maxOf(existing.lastSeenAt, now)
+            )
+        }
+
+        if (!activeCodeKey.isNullOrBlank()) {
+            codeDao.getCode(activeCodeKey)?.let { codeEntity ->
+                codeDao.upsertCode(
+                    codeEntity.copy(
+                        boundAccountId = parsed.accountId,
+                        recoverySecretHash = effectiveHash
+                    )
+                )
+            }
+        }
+
+        StartupAccountBindingResult.Success(
+            accountId = parsed.accountId,
+            accountType = parsed.accountType,
+            generatedRecoverySecret = generatedSecret,
+            syncedToServer = syncedToServer
         )
     }
 
@@ -4411,6 +4662,9 @@ class SubscriptionRepository(
                 restoreRequestedAt = refreshedProfile.restoreRequestedAt,
                 lastSeenAt = maxOf(refreshedProfile.lastSeenAt, now)
             )
+        }
+        if (context != null && SubscriptionConstants.isValidBoundAccountId(resolvedAccountId, resolvedAccountType)) {
+            AppPreferences.setBoundRecoveryContact(context, resolvedAccountId, resolvedAccountType)
         }
 
         return ActiveSubscriptionInfo(

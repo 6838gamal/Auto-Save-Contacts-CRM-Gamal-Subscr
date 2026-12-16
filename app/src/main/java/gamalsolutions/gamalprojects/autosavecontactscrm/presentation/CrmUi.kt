@@ -108,6 +108,9 @@ fun AutoSaveCrmApp(
                 val needsMigrationPrompt by subscriptionViewModel.needsAccountMigrationPrompt.collectAsStateWithLifecycle()
                 val isSubmittingMigration by subscriptionViewModel.isSubmittingMigration.collectAsStateWithLifecycle()
                 val migrationError by subscriptionViewModel.migrationError.collectAsStateWithLifecycle()
+                val shouldShowStartupAccountPrompt by subscriptionViewModel.shouldShowStartupAccountPrompt.collectAsStateWithLifecycle()
+                val isSubmittingStartupAccount by subscriptionViewModel.isSubmittingStartupAccount.collectAsStateWithLifecycle()
+                val startupAccountError by subscriptionViewModel.startupAccountError.collectAsStateWithLifecycle()
 
                 // Auto-lock immediately if 100 free contacts are reached or subscription expires/is revoked
                 LaunchedEffect(hasAppAccess, currentScreen) {
@@ -239,6 +242,37 @@ fun AutoSaveCrmApp(
                         isSubmitting = isSubmittingMigration,
                         onInputChanged = { subscriptionViewModel.clearMigrationError() },
                         onSubmit = { input -> subscriptionViewModel.submitExistingUserMigration(input) }
+                    )
+                } else if (shouldShowStartupAccountPrompt &&
+                    currentScreen != Screen.SPLASH &&
+                    currentScreen != Screen.SUBSCRIPTION_GATE &&
+                    currentScreen != Screen.IDENTITY_RECOVERY
+                ) {
+                    StartupRecoveryAccountDialog(
+                        errorMessage = startupAccountError,
+                        isSubmitting = isSubmittingStartupAccount,
+                        onInputChanged = { subscriptionViewModel.clearStartupAccountError() },
+                        onSubmit = { isEmail, email, countryCode, phone ->
+                            subscriptionViewModel.submitStartupRecoveryAccount(
+                                isEmailMode = isEmail,
+                                emailInput = email,
+                                countryCodeInput = countryCode,
+                                phoneInput = phone
+                            ) { synced ->
+                                Toast.makeText(
+                                    context,
+                                    trText(
+                                        appLanguage,
+                                        if (synced) "تم حفظ وتأمين بيانات الحساب بنجاح."
+                                        else "تم الحفظ محلياً وسيتم المزامنة عند توفر الإنترنت.",
+                                        if (synced) "Account recovery contact saved & secured."
+                                        else "Saved locally; will sync when online."
+                                    ),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        onDismissForever = { subscriptionViewModel.dismissStartupAccountPromptForever() }
                     )
                 }
             }
@@ -2209,6 +2243,10 @@ fun SettingsScreen(
     val dbStatus by subscriptionViewModel.dbConnectionStatus.collectAsStateWithLifecycle()
     val isRefreshingDb by subscriptionViewModel.isRefreshingIdentity.collectAsStateWithLifecycle()
     val nowMillis by subscriptionViewModel.nowMillis.collectAsStateWithLifecycle()
+    val boundRecoveryContact by subscriptionViewModel.boundRecoveryContact.collectAsStateWithLifecycle()
+    val startupAccountPromptDismissed by subscriptionViewModel.startupAccountPromptDismissed.collectAsStateWithLifecycle()
+    val isSubmittingStartupAccount by subscriptionViewModel.isSubmittingStartupAccount.collectAsStateWithLifecycle()
+    val startupAccountError by subscriptionViewModel.startupAccountError.collectAsStateWithLifecycle()
 
     LazyColumn(
         modifier = Modifier
@@ -2248,6 +2286,37 @@ fun SettingsScreen(
                     }
                 )
             }
+        }
+
+        // Account Security Contact (Email or Mobile + Country Code): editable if not saved yet, read-only once saved
+        item {
+            AccountRecoveryContactSettingsCard(
+                boundRecoveryContact = boundRecoveryContact,
+                startupPromptDismissed = startupAccountPromptDismissed,
+                errorMessage = startupAccountError,
+                isSubmitting = isSubmittingStartupAccount,
+                onInputChanged = { subscriptionViewModel.clearStartupAccountError() },
+                onSubmit = { isEmail, email, countryCode, phone ->
+                    subscriptionViewModel.submitStartupRecoveryAccount(
+                        isEmailMode = isEmail,
+                        emailInput = email,
+                        countryCodeInput = countryCode,
+                        phoneInput = phone
+                    ) { synced ->
+                        Toast.makeText(
+                            context,
+                            trText(
+                                appLanguage,
+                                if (synced) "تم حفظ وتأمين بيانات الحساب بنجاح."
+                                else "تم الحفظ محلياً وسيتم المزامنة عند توفر الإنترنت.",
+                                if (synced) "Account recovery contact saved & secured."
+                                else "Saved locally; will sync when online."
+                            ),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            )
         }
 
         // Subscription Details & Account Recovery Quick Access Card

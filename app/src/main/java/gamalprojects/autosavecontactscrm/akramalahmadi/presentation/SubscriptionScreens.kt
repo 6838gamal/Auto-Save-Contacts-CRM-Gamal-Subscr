@@ -1,6 +1,6 @@
 @file:OptIn(ExperimentalMaterial3Api::class)
 
-package gamalprojects.autosavecontactscrm.akramalahmadi.presentation
+package gamalsolutions.gamalprojects.autosavecontactscrm.presentation
 
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -38,7 +39,6 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -48,17 +48,39 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import gamalprojects.autosavecontactscrm.akramalahmadi.R
-import gamalprojects.autosavecontactscrm.akramalahmadi.repositories.ActiveSubscriptionInfo
-import gamalprojects.autosavecontactscrm.akramalahmadi.repositories.DbConnectionStatus
-import gamalprojects.autosavecontactscrm.akramalahmadi.repositories.FreeAccessState
-import gamalprojects.autosavecontactscrm.akramalahmadi.repositories.SubscriptionRepository
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ActiveSubscriptionInfo
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.DbConnectionStatus
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.FreeAccessState
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.SubscriptionPlanTier
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.SubscriptionRepository
+
+internal fun localizedPlanTitle(info: ActiveSubscriptionInfo, language: AppLanguage): String {
+    val customLabel = info.label.trim()
+    val genericDefaults = setOf("باقة شهر واحد", "باقة 5 أشهر", "باقة 12 شهراً", "اشتراك محدد المدة")
+    if (language == AppLanguage.ARABIC) {
+        if (customLabel.isBlank() || (customLabel in genericDefaults && info.planTier != SubscriptionPlanTier.TIMED)) {
+            return info.planTier.displayTitle
+        }
+        return customLabel
+    }
+    if (customLabel.isNotBlank() && customLabel !in genericDefaults) {
+        return customLabel
+    }
+    return when (info.planTier) {
+        SubscriptionPlanTier.ONE_MONTH -> "1-Month Plan"
+        SubscriptionPlanTier.FIVE_MONTHS -> "5-Month Plan"
+        SubscriptionPlanTier.TWELVE_MONTHS -> "12-Month Plan"
+        else -> customLabel.takeIf { it.isNotBlank() && it != "اشتراك محدد المدة" } ?: "Timed Plan"
+    }
+}
 
 @Composable
 fun SubscriptionGateScreen(
     subscriptionViewModel: SubscriptionViewModel,
     canNavigateBack: Boolean = false,
     onNavigateBack: (() -> Unit)? = null,
+    onOpenRecovery: (() -> Unit)? = null,
+    onOpenIdentityRecovery: (() -> Unit)? = null,
     onUnlocked: () -> Unit
 ) {
     // Strictly prevent Back button from returning to the app when locked (e.g. after 100 contacts or expired code)
@@ -69,9 +91,12 @@ fun SubscriptionGateScreen(
     }
 
     val context = LocalContext.current
+    val appLanguage = LocalAppLanguage.current
     val haptic = LocalHapticFeedback.current
 
     val snapshot by subscriptionViewModel.identitySnapshot.collectAsStateWithLifecycle()
+    val currentProfile by subscriptionViewModel.currentProfile.collectAsStateWithLifecycle()
+    val isAccountSuspended by subscriptionViewModel.isAccountSuspended.collectAsStateWithLifecycle()
     val isRefreshing by subscriptionViewModel.isRefreshingIdentity.collectAsStateWithLifecycle()
     val isVerifying by subscriptionViewModel.isVerifying.collectAsStateWithLifecycle()
     val isSubmittingReview by subscriptionViewModel.isSubmittingReview.collectAsStateWithLifecycle()
@@ -86,8 +111,12 @@ fun SubscriptionGateScreen(
     val validActiveSub = activeSubscription?.takeIf {
         !it.isExpired(nowMillis) && !it.isQuotaReached()
     }
+    val needsAccountBinding = currentProfile == null ||
+        currentProfile?.accountType == gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants.ACCOUNT_TYPE_PENDING ||
+        currentProfile?.accountId.isNullOrBlank()
 
     var codeInput by remember { mutableStateOf("") }
+    var accountInput by remember { mutableStateOf("") }
 
     DisposableEffect(canNavigateBack) {
         onDispose {
@@ -103,10 +132,36 @@ fun SubscriptionGateScreen(
         }
     }
 
+    val syncAccountAction = {
+        subscriptionViewModel.syncConnectionAndUserData(
+            accountInput = accountInput,
+            onAutoUnlocked = {
+                Toast.makeText(
+                    context,
+                    trText(appLanguage, "تم العثور على اشتراكك وتفعيله بنجاح!", "Subscription synced & activated successfully!"),
+                    Toast.LENGTH_SHORT
+                ).show()
+                onUnlocked()
+            }
+        )
+    }
+
     val submitAction = {
-        subscriptionViewModel.submitSubscriptionCode(codeInput) {
-            Toast.makeText(context, "تم تفعيل الاشتراك بنجاح!", Toast.LENGTH_SHORT).show()
-            onUnlocked()
+        if (codeInput.isBlank() && accountInput.isNotBlank()) {
+            syncAccountAction()
+        } else {
+            subscriptionViewModel.submitSubscriptionCode(
+                code = codeInput,
+                accountInput = accountInput,
+                requireAccountBinding = needsAccountBinding
+            ) {
+                Toast.makeText(
+                    context,
+                    trText(appLanguage, "تم تفعيل الاشتراك بنجاح!", "Subscription activated successfully!"),
+                    Toast.LENGTH_SHORT
+                ).show()
+                onUnlocked()
+            }
         }
     }
 
@@ -114,12 +169,13 @@ fun SubscriptionGateScreen(
     val adminPhoneDigits = SubscriptionRepository.ADMIN_PHONE_DIGITS
 
     val openWhatsAppSupport = {
+        val currentUserId = snapshot.userId.trim()
         val message = buildString {
             appendLine("مرحباً، أرغب في تفعيل الاشتراك أو الاستفسار في تطبيق AutoSave Contacts CRM.")
-            appendLine("معرف المستخدم: ${snapshot.userId}")
-            appendLine("عنوان IP: ${snapshot.publicIp}")
-            appendLine("الجهاز: ${snapshot.deviceModel}")
-        }
+            if (currentUserId.isNotBlank()) {
+                appendLine("• معرف المستخدم: $currentUserId")
+            }
+        }.trim()
         val waUri = Uri.parse("https://wa.me/$adminPhoneDigits?text=${Uri.encode(message)}")
         val waIntent = Intent(Intent.ACTION_VIEW, waUri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -127,8 +183,12 @@ fun SubscriptionGateScreen(
         try {
             context.startActivity(waIntent)
         } catch (_: Exception) {
-            copyToClipboard(context, "رقم الإدارة", adminPhoneDisplay)
-            Toast.makeText(context, "تم نسخ رقم الإدارة: $adminPhoneDisplay", Toast.LENGTH_LONG).show()
+            copyToClipboard(context, trText(appLanguage, "رقم الإدارة", "Admin Phone"), adminPhoneDisplay, appLanguage)
+            Toast.makeText(
+                context,
+                trText(appLanguage, "تم نسخ رقم الإدارة: $adminPhoneDisplay", "Copied admin phone: $adminPhoneDisplay"),
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -139,7 +199,7 @@ fun SubscriptionGateScreen(
         try {
             context.startActivity(dialIntent)
         } catch (_: Exception) {
-            copyToClipboard(context, "رقم الإدارة", adminPhoneDisplay)
+            copyToClipboard(context, trText(appLanguage, "رقم الإدارة", "Admin Phone"), adminPhoneDisplay, appLanguage)
         }
     }
 
@@ -182,11 +242,11 @@ fun SubscriptionGateScreen(
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                            contentDescription = "العودة للتطبيق",
+                            contentDescription = tr("العودة للتطبيق", "Back to App"),
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("العودة للتطبيق", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(tr("العودة للتطبيق", "Back to App"), fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     }
                 }
             } else {
@@ -225,9 +285,9 @@ fun SubscriptionGateScreen(
 
             Text(
                 text = if (validActiveSub != null) {
-                    "أنت بالفعل مشترك"
+                    tr("أنت بالفعل مشترك", "Already Subscribed")
                 } else {
-                    stringResource(R.string.title_subscription_gate)
+                    tr("تفعيل اشتراك التطبيق", "Activate Subscription")
                 },
                 fontSize = 23.sp,
                 fontWeight = FontWeight.ExtraBold,
@@ -237,14 +297,24 @@ fun SubscriptionGateScreen(
 
             Spacer(modifier = Modifier.height(6.dp))
 
+            val activeTierTitle = validActiveSub?.let { localizedPlanTitle(it, appLanguage) }.orEmpty()
             Text(
                 text = when {
                     validActiveSub != null ->
-                        "اشتراكك الحالي فعّال (${validActiveSub.planTier.displayTitle}) ولا يلزم إدخال أي كود طالما الاشتراك ساري المفعول."
+                        tr(
+                            "اشتراكك الحالي فعّال ($activeTierTitle) ولا يلزم إدخال أي كود طالما الاشتراك ساري المفعول.",
+                            "Your current subscription ($activeTierTitle) is active and valid."
+                        )
                     freeAccessState.isExhausted ->
-                        "وصلت إلى الحد المجاني (${freeAccessState.usedContacts} / ${freeAccessState.limit} جهة اتصال). أدخل كود اشتراك (5 أشهر أو 12 شهراً) للمتابعة."
+                        tr(
+                            "وصلت إلى الحد المجاني (${freeAccessState.usedContacts} / ${freeAccessState.limit} جهة اتصال). أدخل كود الاشتراك المعتمد من لوحة التحكم للمتابعة.",
+                            "You reached the free limit (${freeAccessState.usedContacts} / ${freeAccessState.limit} contacts). Enter an activation code from the dashboard to continue."
+                        )
                     else ->
-                        "أنت حالياً على الخطة المجانية المحدودة (${freeAccessState.usedContacts} / ${freeAccessState.limit} • متبقي ${freeAccessState.remainingContacts} جهة اتصال). لتفعيل الباقة أدخل كود 5 أشهر أو 12 شهراً."
+                        tr(
+                            "أنت حالياً على الخطة المجانية المحدودة (${freeAccessState.usedContacts} / ${freeAccessState.limit} • متبقي ${freeAccessState.remainingContacts} جهة اتصال). لتفعيل باقتك أدخل كود الاشتراك من لوحة التحكم.",
+                            "You are on the free tier (${freeAccessState.usedContacts} / ${freeAccessState.limit} • ${freeAccessState.remainingContacts} remaining). Enter a subscription code from the dashboard to upgrade."
+                        )
                 },
                 fontSize = 12.sp,
                 color = when {
@@ -260,7 +330,7 @@ fun SubscriptionGateScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Prominent Direct Contact Highlight Banner (+967 772 920 748) above fold
+            // Prominent Direct Contact Highlight Banner (+967774440982) above fold
             Surface(
                 color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
                 shape = RoundedCornerShape(16.dp),
@@ -285,7 +355,7 @@ fun SubscriptionGateScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "للتفعيل أو الاستفسار تواصل مع الإدارة",
+                            text = tr("للتفعيل أو الاستفسار تواصل مع الإدارة", "Contact Support for Activation"),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onBackground
@@ -317,7 +387,7 @@ fun SubscriptionGateScreen(
                         ) {
                             Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("واتساب", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(tr("واتساب", "WhatsApp"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(
                             onClick = dialAdminPhone,
@@ -330,17 +400,79 @@ fun SubscriptionGateScreen(
                         ) {
                             Icon(Icons.Filled.Call, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("اتصال", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(tr("اتصال", "Call"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(
-                            onClick = { copyToClipboard(context, "رقم الإدارة", adminPhoneDisplay) },
+                            onClick = { copyToClipboard(context, trText(appLanguage, "رقم الإدارة", "Admin Phone"), adminPhoneDisplay, appLanguage) },
                             shape = RoundedCornerShape(10.dp),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                             modifier = Modifier
                                 .height(42.dp)
                                 .testTag("banner_copy_button")
                         ) {
-                            Icon(Icons.Filled.ContentCopy, contentDescription = "نسخ الرقم", modifier = Modifier.size(16.dp))
+                            Icon(Icons.Filled.ContentCopy, contentDescription = tr("نسخ الرقم", "Copy number"), modifier = Modifier.size(16.dp))
+                        }
+                    }
+
+                    if (snapshot.userId.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    width = 1.dp,
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f),
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .testTag("gate_user_id_card")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = tr("معرف المستخدم", "User ID"),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                    )
+                                    Text(
+                                        text = snapshot.userId,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        style = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr),
+                                        modifier = Modifier.testTag("gate_user_id_text")
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        copyToClipboard(
+                                            context,
+                                            trText(appLanguage, "معرف المستخدم", "User ID"),
+                                            snapshot.userId,
+                                            appLanguage
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("gate_copy_user_id_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.ContentCopy,
+                                        contentDescription = tr("نسخ معرف المستخدم", "Copy user ID"),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -352,10 +484,17 @@ fun SubscriptionGateScreen(
                 dbStatus = dbStatus,
                 isBusy = isRefreshing || isVerifying,
                 onRetrySync = {
-                    subscriptionViewModel.syncConnectionAndUserData(onAutoUnlocked = {
-                        Toast.makeText(context, "تم تفعيل اشتراكك بنجاح!", Toast.LENGTH_SHORT).show()
-                        onUnlocked()
-                    })
+                    subscriptionViewModel.syncConnectionAndUserData(
+                        accountInput = accountInput,
+                        onAutoUnlocked = {
+                            Toast.makeText(
+                                context,
+                                trText(appLanguage, "تم تفعيل اشتراكك بنجاح!", "Subscription activated successfully!"),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            onUnlocked()
+                        }
+                    )
                 }
             )
 
@@ -386,8 +525,160 @@ fun SubscriptionGateScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                 Column(modifier = Modifier.padding(18.dp)) {
+                    if (isAccountSuspended) {
+                        Surface(
+                            color = Color(0xFFF59E0B).copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp)
+                                .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                                .testTag("gate_account_suspended_banner")
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = tr(
+                                        "حسابك موقوف مؤقتاً بانتظار تأكيد الاستعادة من الإدارة عبر واتساب.",
+                                        "Your account is temporarily suspended pending WhatsApp recovery verification."
+                                    ),
+                                    color = Color(0xFFF59E0B),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                TextButton(
+                                    onClick = {
+                                        if (onOpenRecovery != null) {
+                                            onOpenRecovery()
+                                        } else {
+                                            val remainingMins = currentProfile?.subscriptionExpiresAt?.let {
+                                                ((it - System.currentTimeMillis()) / 60_000L).coerceAtLeast(0L)
+                                            } ?: currentProfile?.remainingMinutes ?: 0L
+                                            val waPayload = gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants.buildWhatsAppMessage(
+                                                accountId = currentProfile?.accountId ?: snapshot.userId,
+                                                accountType = currentProfile?.accountType ?: gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants.ACCOUNT_TYPE_PENDING,
+                                                oldUserId = currentProfile?.userId ?: snapshot.userId,
+                                                newUserId = snapshot.userId,
+                                                deviceModel = snapshot.deviceModel,
+                                                requestedAtMillis = currentProfile?.restoreRequestedAt ?: System.currentTimeMillis(),
+                                                remainingMinutes = remainingMins
+                                            )
+                                            gamalsolutions.gamalprojects.autosavecontactscrm.managers.SubscriptionConstants.openWhatsApp(
+                                                context = context,
+                                                message = waPayload
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("gate_suspended_open_recovery_button")
+                                ) {
+                                    Text(
+                                        text = tr("مراسلة الدعم عبر واتساب للتأكيد", "Message WhatsApp Support to Verify"),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (needsAccountBinding) {
+                        Text(
+                            text = tr("البريد الإلكتروني أو رقم الهاتف (لحفظ واستعادة الاشتراك)", "Email or Phone Number (Required for Recovery)"),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        val accountFieldHasError = !gateError.isNullOrBlank() && (
+                            gateError!!.contains("البريد") ||
+                                gateError!!.contains("الإيميل") ||
+                                gateError!!.contains("الهاتف") ||
+                                gateError!!.contains("الرقم") ||
+                                gateError!!.contains("الحساب") ||
+                                gateError!!.contains("قاعدة البيانات")
+                            )
+                        OutlinedTextField(
+                            value = accountInput,
+                            onValueChange = {
+                                accountInput = it
+                                if (gateError != null) subscriptionViewModel.clearGateError()
+                            },
+                            placeholder = {
+                                Text(
+                                    text = "name@example.com / 9677XXXXXXXX",
+                                    fontSize = 12.sp,
+                                    style = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr)
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.AlternateEmail,
+                                    contentDescription = null,
+                                    tint = if (accountFieldHasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                                )
+                            },
+                            singleLine = true,
+                            isError = accountFieldHasError,
+                            textStyle = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr),
+                            keyboardOptions = KeyboardOptions(
+                                imeAction = ImeAction.Next
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("activation_account_input")
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = syncAccountAction,
+                            enabled = !isRefreshing && !isVerifying && !isSubmittingReview && accountInput.isNotBlank(),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("sync_account_db_button")
+                        ) {
+                            Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = tr(
+                                    "مزامنة والتحقق من الحساب في قاعدة البيانات",
+                                    "Sync & Verify Account in Database"
+                                ),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(14.dp))
+                    } else if (!currentProfile?.accountId.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Filled.VerifiedUser, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = tr(
+                                        "مربوط بالحساب: ${currentProfile?.accountId}",
+                                        "Bound account: ${currentProfile?.accountId}"
+                                    ),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+
                     Text(
-                        text = stringResource(R.string.label_subscription_code),
+                        text = tr("كود الاشتراك", "Subscription Code"),
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.onSurface
@@ -403,7 +694,7 @@ fun SubscriptionGateScreen(
                         },
                         placeholder = {
                             Text(
-                                text = stringResource(R.string.hint_subscription_code),
+                                text = tr("أدخل كود الاشتراك الخاص بك", "Enter your subscription code"),
                                 fontSize = 12.sp,
                                 style = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr)
                             )
@@ -422,7 +713,7 @@ fun SubscriptionGateScreen(
                                         codeInput = ""
                                         subscriptionViewModel.clearGateError()
                                     }) {
-                                        Icon(Icons.Filled.Clear, contentDescription = "مسح")
+                                        Icon(Icons.Filled.Clear, contentDescription = tr("مسح", "Clear"))
                                     }
                                 } else {
                                     IconButton(onClick = {
@@ -432,10 +723,14 @@ fun SubscriptionGateScreen(
                                             codeInput = clip.uppercase()
                                             subscriptionViewModel.clearGateError()
                                         } else {
-                                            Toast.makeText(context, "الحافظة فارغة", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(
+                                                context,
+                                                trText(appLanguage, "الحافظة فارغة", "Clipboard is empty"),
+                                                Toast.LENGTH_SHORT
+                                            ).show()
                                         }
                                     }) {
-                                        Icon(Icons.Filled.ContentPaste, contentDescription = "لصق الكود")
+                                        Icon(Icons.Filled.ContentPaste, contentDescription = tr("لصق الكود", "Paste code"))
                                     }
                                 }
                             }
@@ -473,6 +768,7 @@ fun SubscriptionGateScreen(
                                 .background(alertColor.copy(alpha = 0.14f))
                                 .border(1.dp, alertColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
                                 .padding(12.dp)
+                                .testTag("gate_error_banner")
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
@@ -507,7 +803,7 @@ fun SubscriptionGateScreen(
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        text = "التواصل مع صاحب المشروع",
+                                        text = tr("التواصل مع صاحب المشروع", "Contact App Owner"),
                                         color = alertColor,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold
@@ -535,12 +831,12 @@ fun SubscriptionGateScreen(
                                 modifier = Modifier.size(22.dp)
                             )
                             Spacer(modifier = Modifier.width(10.dp))
-                            Text("جاري التحقق...", fontWeight = FontWeight.Bold)
+                            Text(tr("جاري التحقق...", "Verifying..."), fontWeight = FontWeight.Bold)
                         } else {
                             Icon(Icons.Filled.LockOpen, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = stringResource(R.string.action_activate_subscription),
+                                text = tr("تفعيل والدخول للتطبيق", "Activate & Continue"),
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp
                             )
@@ -550,7 +846,7 @@ fun SubscriptionGateScreen(
                     Spacer(modifier = Modifier.height(10.dp))
 
                     OutlinedButton(
-                        onClick = { subscriptionViewModel.requestCodeReview(codeInput) },
+                        onClick = { subscriptionViewModel.requestCodeReview(codeInput, accountInput) },
                         enabled = !isVerifying && !isSubmittingReview,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
@@ -564,13 +860,52 @@ fun SubscriptionGateScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("جاري إرسال طلب المراجعة...", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            Text(tr("جاري إرسال طلب المراجعة...", "Submitting review request..."), fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         } else {
                             Icon(Icons.Filled.RateReview, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "طلب مراجعة وتفعيل الاشتراك",
+                                text = tr("طلب مراجعة وتفعيل الاشتراك", "Request Review & Activation"),
                                 fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    if (onOpenRecovery != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        TextButton(
+                            onClick = onOpenRecovery,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("gate_open_recovery_button")
+                        ) {
+                            Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = tr("استعادة الحساب (لدي رمز RCV)", "Recover Account (Have RCV Secret)"),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    if (onOpenIdentityRecovery != null) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        OutlinedButton(
+                            onClick = onOpenIdentityRecovery,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("gate_open_identity_recovery_button")
+                        ) {
+                            Icon(Icons.Filled.ManageAccounts, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = tr("استعادة الهوية بعد الفورمات (بالإيميل أو الجوال)", "Recover Identity (Email / Phone)"),
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -593,7 +928,7 @@ fun SubscriptionGateScreen(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
                                     imageVector = Icons.Filled.MarkEmailRead,
-                                    contentDescription = "طلب مراجعة",
+                                    contentDescription = tr("طلب مراجعة", "Review Request"),
                                     tint = Color(0xFF10B981),
                                     modifier = Modifier.size(20.dp)
                                 )
@@ -609,16 +944,23 @@ fun SubscriptionGateScreen(
                             Spacer(modifier = Modifier.height(8.dp))
                             TextButton(
                                 onClick = {
-                                    subscriptionViewModel.syncConnectionAndUserData(onAutoUnlocked = {
-                                        Toast.makeText(context, "تم اعتماد اشتراكك والدخول بنجاح!", Toast.LENGTH_SHORT).show()
-                                        onUnlocked()
-                                    })
+                                    subscriptionViewModel.syncConnectionAndUserData(
+                                        accountInput = accountInput,
+                                        onAutoUnlocked = {
+                                            Toast.makeText(
+                                                context,
+                                                trText(appLanguage, "تم اعتماد اشتراكك والدخول بنجاح!", "Subscription approved!"),
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                            onUnlocked()
+                                        }
+                                    )
                                 },
                                 modifier = Modifier.testTag("check_approval_button")
                             ) {
                                 Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("فحص حالة الموافقة الآن", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text(tr("فحص حالة الموافقة الآن", "Check Approval Status"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -628,91 +970,7 @@ fun SubscriptionGateScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Captured User Identity & Public IP Card
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Filled.Fingerprint,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "بيانات التعريف ومنع التكرار",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp
-                            )
-                        }
-                        IconButton(
-                            onClick = { subscriptionViewModel.refreshIdentity() },
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            if (isRefreshing) {
-                                CircularProgressIndicator(
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Filled.Refresh,
-                                    contentDescription = "تحديث عنوان IP",
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    IdentityInfoRow(
-                        label = stringResource(R.string.label_user_identifier),
-                        value = snapshot.userId,
-                        isMonospace = true,
-                        onCopy = {
-                            copyToClipboard(context, "User ID", snapshot.userId)
-                        }
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = Color.Gray.copy(alpha = 0.15f))
-                    IdentityInfoRow(
-                        label = stringResource(R.string.label_user_ip),
-                        value = if (isRefreshing) "جاري الجلب..." else snapshot.publicIp,
-                        isMonospace = true,
-                        onCopy = {
-                            copyToClipboard(context, "IP Address", snapshot.publicIp)
-                        }
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = Color.Gray.copy(alpha = 0.15f))
-                    IdentityInfoRow(
-                        label = stringResource(R.string.label_device_name),
-                        value = "${snapshot.deviceModel} • ${snapshot.networkType}",
-                        isMonospace = false
-                    )
-                    if (snapshot.locationInfo.isNotBlank()) {
-                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = Color.Gray.copy(alpha = 0.15f))
-                        IdentityInfoRow(
-                            label = "الشبكة / الموقع",
-                            value = snapshot.locationInfo,
-                            isMonospace = false
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // Admin Support & Contact Card (+967 772 920 748)
+            // Admin Support & Contact Card (+967774440982)
             Card(
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
@@ -742,7 +1000,7 @@ fun SubscriptionGateScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "التواصل مع الإدارة للتفعيل أو الاستفسار",
+                            text = tr("التواصل مع الإدارة للتفعيل أو الاستفسار", "Contact Admin for Activation"),
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp,
                             color = MaterialTheme.colorScheme.onBackground
@@ -752,7 +1010,10 @@ fun SubscriptionGateScreen(
                     Spacer(modifier = Modifier.height(8.dp))
 
                     Text(
-                        text = "لطلب كود التفعيل، تجديد الاشتراك، أو لأي استفسار يمكنكم التواصل مباشرة مع الإدارة على الرقم:",
+                        text = tr(
+                            "لطلب كود التفعيل، تجديد الاشتراك، أو لأي استفسار يمكنكم التواصل مباشرة مع الإدارة على الرقم:",
+                            "To request an activation code, renew your plan, or ask questions, contact support directly:"
+                        ),
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.78f),
                         textAlign = TextAlign.Center,
@@ -784,7 +1045,7 @@ fun SubscriptionGateScreen(
                             )
                             IconButton(
                                 onClick = {
-                                    copyToClipboard(context, "رقم الإدارة", adminPhoneDisplay)
+                                    copyToClipboard(context, trText(appLanguage, "رقم الإدارة", "Admin Phone"), adminPhoneDisplay, appLanguage)
                                 },
                                 modifier = Modifier
                                     .size(48.dp)
@@ -792,7 +1053,7 @@ fun SubscriptionGateScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.ContentCopy,
-                                    contentDescription = "نسخ رقم الإدارة",
+                                    contentDescription = tr("نسخ رقم الإدارة", "Copy admin phone"),
                                     tint = MaterialTheme.colorScheme.primary
                                 )
                             }
@@ -819,7 +1080,7 @@ fun SubscriptionGateScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("واتساب الإدارة", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(tr("واتساب الإدارة", "WhatsApp Admin"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
 
                         OutlinedButton(
@@ -836,7 +1097,148 @@ fun SubscriptionGateScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("اتصال هاتفي", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(tr("اتصال هاتفي", "Phone Call"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = tr("التواصل المباشر مع المطور (قابل للنسخ والتحويل):", "Direct Developer Contact (Copyable & Portable):"),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.25f), RoundedCornerShape(12.dp))
+                            .testTag("gate_developer_contact_box")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Email,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Box(modifier = Modifier.weight(1f)) {
+                                    SelectionContainer {
+                                        Text(
+                                            text = DeveloperContactInfo.EMAIL,
+                                            fontSize = 12.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr),
+                                            modifier = Modifier.testTag("gate_developer_email_text")
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        DeveloperContactInfo.copyValue(
+                                            context = context,
+                                            label = trText(appLanguage, "البريد الإلكتروني", "Email"),
+                                            value = DeveloperContactInfo.EMAIL,
+                                            language = appLanguage
+                                        )
+                                    },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.ContentCopy,
+                                        contentDescription = tr("نسخ البريد", "Copy email"),
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        DeveloperContactInfo.openEmailClient(context, appLanguage)
+                                    },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                        contentDescription = tr("إرسال بريد", "Send email"),
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.14f))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Chat,
+                                    contentDescription = null,
+                                    tint = Color(0xFF10B981),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Box(modifier = Modifier.weight(1f)) {
+                                    SelectionContainer {
+                                        Text(
+                                            text = DeveloperContactInfo.WHATSAPP_USERNAME,
+                                            fontSize = 13.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF10B981),
+                                            style = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr),
+                                            modifier = Modifier.testTag("gate_developer_whatsapp_text")
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        DeveloperContactInfo.copyValue(
+                                            context = context,
+                                            label = trText(appLanguage, "مستخدم الواتساب", "WhatsApp Username"),
+                                            value = DeveloperContactInfo.WHATSAPP_USERNAME,
+                                            language = appLanguage
+                                        )
+                                    },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.ContentCopy,
+                                        contentDescription = tr("نسخ مستخدم الواتساب", "Copy WhatsApp username"),
+                                        tint = Color(0xFF10B981),
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        DeveloperContactInfo.openWhatsAppHandle(context, appLanguage)
+                                    },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                        contentDescription = tr("فتح واتساب", "Open WhatsApp"),
+                                        tint = Color(0xFF10B981),
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -856,14 +1258,14 @@ fun ServerConnectionBadgeCard(
             MaterialTheme.colorScheme.secondary.copy(alpha = 0.08f),
             MaterialTheme.colorScheme.secondary,
             Icons.Filled.Sync,
-            "حالة الاتصال: جاري التحقق...",
+            tr("حالة الاتصال: جاري التحقق...", "Connection: Checking..."),
             null
         )
         is DbConnectionStatus.Connected -> Tuple5(
             Color(0xFF10B981).copy(alpha = 0.10f),
             Color(0xFF10B981),
             Icons.Filled.CloudDone,
-            "حالة الاتصال: متصل",
+            tr("حالة الاتصال: متصل", "Connection: Connected"),
             null
         )
         is DbConnectionStatus.Disconnected,
@@ -871,8 +1273,11 @@ fun ServerConnectionBadgeCard(
             Color(0xFFF59E0B).copy(alpha = 0.12f),
             Color(0xFFF59E0B),
             Icons.Filled.CloudOff,
-            "حالة الاتصال: غير متصل",
-            "تواصل مع الإدارة لمراجعة الأمر (${SubscriptionRepository.ADMIN_PHONE_DISPLAY})"
+            tr("حالة الاتصال: غير متصل", "Connection: Offline"),
+            tr(
+                "تواصل مع الإدارة لمراجعة الأمر (${SubscriptionRepository.ADMIN_PHONE_DISPLAY})",
+                "Contact support for assistance (${SubscriptionRepository.ADMIN_PHONE_DISPLAY})"
+            )
         )
     }
 
@@ -937,7 +1342,7 @@ fun ServerConnectionBadgeCard(
             ) {
                 Icon(
                     imageVector = Icons.Filled.Refresh,
-                    contentDescription = "تحديث الاتصال",
+                    contentDescription = tr("تحديث الاتصال", "Refresh connection"),
                     tint = accentColor,
                     modifier = Modifier.size(18.dp)
                 )
@@ -968,19 +1373,19 @@ fun UsageAccountingBreakdownRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         UsageBreakdownCell(
-            label = "المحفوظ حالياً",
+            label = tr("المحفوظ حالياً", "Saved Now"),
             value = "$currentlySaved",
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.weight(1f)
         )
         UsageBreakdownCell(
-            label = "المحذوف (محسوب)",
+            label = tr("المحذوف (محسوب)", "Deleted (Counted)"),
             value = "$deleted",
             color = if (deleted > 0) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
             modifier = Modifier.weight(1f)
         )
         UsageBreakdownCell(
-            label = "المحسوب فعلياً",
+            label = tr("المحسوب فعلياً", "Total Used"),
             value = if (limit != null && limit > 0) "$effectiveUsed/$limit" else "$effectiveUsed",
             color = accentColor,
             modifier = Modifier.weight(1f)
@@ -1034,12 +1439,21 @@ fun FreeTierSensitivityCard(freeState: FreeAccessState) {
         else -> MaterialTheme.colorScheme.primary
     }
     val statusHeadline = when {
-        freeState.isExhausted -> "نفد الحد المجاني بالكامل (100 / 100)"
+        freeState.isExhausted -> tr("نفد الحد المجاني بالكامل (100 / 100)", "Free Tier Limit Exhausted (100 / 100)")
         freeState.usedContacts >= (freeState.limit * 0.9f) ->
-            "تحذير حرج: متبقي ${freeState.remainingContacts} جهة اتصال فقط!"
+            tr(
+                "تحذير حرج: متبقي ${freeState.remainingContacts} جهة اتصال فقط!",
+                "Critical Warning: Only ${freeState.remainingContacts} free contacts remaining!"
+            )
         freeState.usedContacts >= (freeState.limit * 0.7f) ->
-            "تنبيه: اقتربت من نهاية الرصيد المجاني (متبقي ${freeState.remainingContacts})"
-        else -> "الخطة المجانية المحدودة: متبقي ${freeState.remainingContacts} من أصل ${freeState.limit}"
+            tr(
+                "تنبيه: اقتربت من نهاية الرصيد المجاني (متبقي ${freeState.remainingContacts})",
+                "Notice: Approaching free limit (${freeState.remainingContacts} remaining)"
+            )
+        else -> tr(
+            "الخطة المجانية المحدودة: متبقي ${freeState.remainingContacts} من أصل ${freeState.limit}",
+            "Free Tier: ${freeState.remainingContacts} of ${freeState.limit} remaining"
+        )
     }
 
     Card(
@@ -1103,9 +1517,15 @@ fun FreeTierSensitivityCard(freeState: FreeAccessState) {
             Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = if (freeState.deletedContacts > 0) {
-                    "المتاح في الوضع المجاني حتى ${freeState.limit} جهة اتصال فقط، وتُحتسب الأرقام المحذوفة والمصدّرة ضمن الاستهلاك الفعلي لمنع تجاوز الحد."
+                    tr(
+                        "المتاح في الوضع المجاني حتى ${freeState.limit} جهة اتصال فقط، وتُحتسب الأرقام المحذوفة والمصدّرة ضمن الاستهلاك الفعلي لمنع تجاوز الحد.",
+                        "The free plan covers up to ${freeState.limit} contacts; deleted or exported numbers remain counted toward usage."
+                    )
                 } else {
-                    "المتاح في الوضع المجاني حتى ${freeState.limit} جهة اتصال فقط، وبعدها يلزم كود اشتراك (5 أشهر أو 12 شهراً)."
+                    tr(
+                        "المتاح في الوضع المجاني حتى ${freeState.limit} جهة اتصال فقط، وبعدها يلزم إدخال كود اشتراك فعّال حسب الباقات المتوفرة في لوحة التحكم.",
+                        "The free plan includes up to ${freeState.limit} contacts. Activate an active subscription plan from the dashboard afterwards."
+                    )
                 },
                 fontSize = 10.sp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
@@ -1121,12 +1541,17 @@ fun AlreadySubscribedCountdownCard(
     nowMillis: Long,
     onContinueClick: () -> Unit
 ) {
+    val appLanguage = LocalAppLanguage.current
     val accentColor = resolveUrgencyColor(info.expiresAt, nowMillis)
     val parts = computeCountdownParts(info.expiresAt, nowMillis)
-    val expiryFormatted = remember(info.expiresAt) {
+    val planTitle = localizedPlanTitle(info, appLanguage)
+    val expiryFormatted = remember(info.expiresAt, appLanguage) {
         info.expiresAt?.let {
-            java.text.SimpleDateFormat("yyyy/MM/dd - HH:mm", java.util.Locale("ar")).format(java.util.Date(it))
-        } ?: "غير محدد"
+            java.text.SimpleDateFormat(
+                "yyyy/MM/dd - HH:mm",
+                if (appLanguage == AppLanguage.ARABIC) java.util.Locale("ar") else java.util.Locale.ENGLISH
+            ).format(java.util.Date(it))
+        } ?: trText(appLanguage, "غير محدد", "Unspecified")
     }
 
     Card(
@@ -1150,36 +1575,55 @@ fun AlreadySubscribedCountdownCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
                         imageVector = Icons.Filled.Verified,
-                        contentDescription = "أنت بالفعل مشترك",
+                        contentDescription = tr("أنت بالفعل مشترك", "Already Subscribed"),
                         tint = Color(0xFF10B981),
                         modifier = Modifier.size(24.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "أنت بالفعل مشترك",
+                        text = tr("أنت بالفعل مشترك", "Already Subscribed"),
                         fontSize = 17.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = Color(0xFF10B981)
                     )
                 }
-                Surface(
-                    color = Color(0xFF10B981).copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Text(
-                        text = info.planTier.displayTitle,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF10B981),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (info.isTrial) {
+                        Surface(
+                            color = Color(0xFFF59E0B).copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = tr("تجريبي", "Trial"),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFF59E0B),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    Surface(
+                        color = Color(0xFF10B981).copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = planTitle,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF10B981),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
 
             Text(
-                text = "حالة الكود سارية ولا حاجة لإدخال أي كود جديد. فيما يلي العداد التنازلي للمدة المتبقية قبل انتهاء الاشتراك:",
+                text = tr(
+                    "حالة الكود سارية ولا حاجة لإدخال أي كود جديد. فيما يلي العداد التنازلي للمدة المتبقية قبل انتهاء الاشتراك:",
+                    "Your subscription is active. Here is your remaining time countdown:"
+                ),
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f),
                 textAlign = TextAlign.Center,
@@ -1205,21 +1649,31 @@ fun AlreadySubscribedCountdownCard(
             Spacer(modifier = Modifier.height(12.dp))
 
             IdentityInfoRow(
-                label = "تاريخ انتهاء الاشتراك",
+                label = tr("تاريخ انتهاء الاشتراك", "Expires On"),
                 value = expiryFormatted,
                 isMonospace = false
             )
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = Color.Gray.copy(alpha = 0.15f))
             IdentityInfoRow(
-                label = "الباقة / الكود",
-                value = "${info.planTier.displayTitle} (${info.code})",
+                label = tr("المدة المستغرقة", "Elapsed Duration"),
+                value = formatElapsedDuration(info.activatedAt, nowMillis),
+                isMonospace = false
+            )
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = Color.Gray.copy(alpha = 0.15f))
+            IdentityInfoRow(
+                label = tr("الباقة / الكود", "Plan / Code"),
+                value = "$planTitle (${info.code})",
                 isMonospace = false
             )
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = Color.Gray.copy(alpha = 0.15f))
             val max = info.maxContacts
             IdentityInfoRow(
-                label = if (info.deletedContacts > 0) "الاستهلاك الفعلي للعملاء" else "العملاء المحفوظون",
-                value = if (max != null && max > 0) "${info.usedContacts} / $max (متبقي ${info.remainingContacts()})" else "${info.usedContacts} محفوظ",
+                label = if (info.deletedContacts > 0) tr("الاستهلاك الفعلي للعملاء", "Effective Usage") else tr("العملاء المحفوظون", "Saved Contacts"),
+                value = if (max != null && max > 0) {
+                    tr("${info.usedContacts} / $max (متبقي ${info.remainingContacts()})", "${info.usedContacts} / $max (${info.remainingContacts()} left)")
+                } else {
+                    tr("${info.usedContacts} محفوظ", "${info.usedContacts} saved")
+                },
                 isMonospace = false
             )
             if (info.deletedContacts > 0) {
@@ -1234,7 +1688,7 @@ fun AlreadySubscribedCountdownCard(
                 )
             }
 
-            val urgencyBanner = resolveUrgencyMessage(info.expiresAt, nowMillis)
+            val urgencyBanner = resolveUrgencyMessage(info.expiresAt, nowMillis, appLanguage)
             if (urgencyBanner != null) {
                 Spacer(modifier = Modifier.height(12.dp))
                 Surface(
@@ -1264,7 +1718,7 @@ fun AlreadySubscribedCountdownCard(
             ) {
                 Icon(Icons.Filled.Dashboard, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("العودة إلى لوحة التحكم", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(tr("العودة إلى لوحة التحكم", "Back to Dashboard"), fontWeight = FontWeight.Bold, fontSize = 14.sp)
             }
         }
     }
@@ -1276,6 +1730,7 @@ fun FreeUsageStatusCard(
     onActivateCodeClick: () -> Unit
 ) {
     val context = LocalContext.current
+    val appLanguage = LocalAppLanguage.current
     val adminPhoneDisplay = SubscriptionRepository.ADMIN_PHONE_DISPLAY
     val adminPhoneDigits = SubscriptionRepository.ADMIN_PHONE_DIGITS
     val progress = (freeState.usedContacts.toFloat() / freeState.limit.toFloat()).coerceIn(0f, 1f)
@@ -1322,12 +1777,15 @@ fun FreeUsageStatusCard(
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
                         Text(
-                            text = "حساب مجاني محدود (غير مشترك)",
+                            text = tr("حساب مجاني محدود (غير مشترك)", "Free Limited Account"),
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp
                         )
                         Text(
-                            text = "الحد الأقصى المجاني ${freeState.limit} جهة اتصال فقط (باقات التفعيل: 5 أشهر أو 12 شهراً)",
+                            text = tr(
+                                "الحد الأقصى المجاني ${freeState.limit} جهة اتصال (حسب إعدادات لوحة التحكم)",
+                                "Free tier up to ${freeState.limit} contacts (configured from dashboard)"
+                            ),
                             fontSize = 11.sp,
                             color = if (isWarningTier) accentColor else Color.Gray
                         )
@@ -1341,9 +1799,12 @@ fun FreeUsageStatusCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(text = "الاستهلاك الفعلي المجاني:", fontSize = 12.sp, color = Color.Gray)
+                Text(text = tr("الاستهلاك الفعلي المجاني:", "Free Tier Usage:"), fontSize = 12.sp, color = Color.Gray)
                 Text(
-                    text = "${freeState.usedContacts} / ${freeState.limit} (متبقي ${freeState.remainingContacts})",
+                    text = tr(
+                        "${freeState.usedContacts} / ${freeState.limit} (متبقي ${freeState.remainingContacts})",
+                        "${freeState.usedContacts} / ${freeState.limit} (${freeState.remainingContacts} left)"
+                    ),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     color = accentColor
@@ -1372,7 +1833,10 @@ fun FreeUsageStatusCard(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "يتم احتساب الأرقام المحذوفة والمصدّرة ضمن الاستهلاك الفعلي لمنع تجاوز الحد (${freeState.limit}).",
+                    text = tr(
+                        "يتم احتساب الأرقام المحذوفة والمصدّرة ضمن الاستهلاك الفعلي لمنع تجاوز الحد (${freeState.limit}).",
+                        "Deleted and exported numbers remain counted toward your quota (${freeState.limit})."
+                    ),
                     fontSize = 10.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
                     lineHeight = 14.sp
@@ -1382,9 +1846,15 @@ fun FreeUsageStatusCard(
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = if (freeState.isExhausted) {
-                        "انتهى الحد المجاني تماماً! يرجى تفعيل كود اشتراك (5 أشهر أو 12 شهراً) للاستمرار."
+                        tr(
+                            "انتهى الحد المجاني تماماً! يرجى تفعيل كود اشتراك فعّال للاستمرار.",
+                            "Free quota reached! Activate a valid subscription code to continue."
+                        )
                     } else {
-                        "تنبيه: أوشك الرصيد المجاني على النفاد — متبقي ${freeState.remainingContacts} جهة اتصال فقط قبل القفل."
+                        tr(
+                            "تنبيه: أوشك الرصيد المجاني على النفاد — متبقي ${freeState.remainingContacts} جهة اتصال فقط قبل القفل.",
+                            "Warning: Only ${freeState.remainingContacts} free contacts remaining before lock."
+                        )
                     },
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
@@ -1405,7 +1875,7 @@ fun FreeUsageStatusCard(
                 Icon(Icons.Filled.VpnKey, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "مباشرة التفعيل والاشتراك",
+                    text = tr("مباشرة التفعيل والاشتراك", "Activate Subscription"),
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -1422,7 +1892,7 @@ fun FreeUsageStatusCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "للحصول على كود اشتراك أو الاستفسار:",
+                        text = tr("للحصول على كود اشتراك أو الاستفسار:", "For activation codes or support:"),
                         fontSize = 11.sp,
                         color = Color.Gray
                     )
@@ -1445,12 +1915,12 @@ fun FreeUsageStatusCard(
                                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 })
                             } catch (_: Exception) {
-                                copyToClipboard(context, "رقم الإدارة", adminPhoneDisplay)
+                                copyToClipboard(context, trText(appLanguage, "رقم الإدارة", "Admin Phone"), adminPhoneDisplay, appLanguage)
                             }
                         },
                         modifier = Modifier.size(48.dp)
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "واتساب الإدارة", tint = MaterialTheme.colorScheme.primary)
+                        Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = tr("واتساب الإدارة", "WhatsApp Admin"), tint = MaterialTheme.colorScheme.primary)
                     }
                     IconButton(
                         onClick = {
@@ -1459,12 +1929,12 @@ fun FreeUsageStatusCard(
                                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 })
                             } catch (_: Exception) {
-                                copyToClipboard(context, "رقم الإدارة", adminPhoneDisplay)
+                                copyToClipboard(context, trText(appLanguage, "رقم الإدارة", "Admin Phone"), adminPhoneDisplay, appLanguage)
                             }
                         },
                         modifier = Modifier.size(48.dp)
                     ) {
-                        Icon(Icons.Filled.Call, contentDescription = "اتصال بالإدارة", tint = MaterialTheme.colorScheme.primary)
+                        Icon(Icons.Filled.Call, contentDescription = tr("اتصال بالإدارة", "Call Admin"), tint = MaterialTheme.colorScheme.primary)
                     }
                 }
             }
@@ -1479,10 +1949,12 @@ fun SubscriptionStatusCard(
 ) {
     if (info == null) return
     val context = LocalContext.current
+    val appLanguage = LocalAppLanguage.current
     val adminPhoneDisplay = SubscriptionRepository.ADMIN_PHONE_DISPLAY
     val accentColor = resolveUrgencyColor(info.expiresAt, nowMillis)
     val parts = computeCountdownParts(info.expiresAt, nowMillis)
-    val urgencyBanner = resolveUrgencyMessage(info.expiresAt, nowMillis)
+    val urgencyBanner = resolveUrgencyMessage(info.expiresAt, nowMillis, appLanguage)
+    val planTitle = localizedPlanTitle(info, appLanguage)
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1499,7 +1971,7 @@ fun SubscriptionStatusCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     Box(
                         modifier = Modifier
                             .size(40.dp)
@@ -1516,36 +1988,52 @@ fun SubscriptionStatusCard(
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
                         Text(
-                            text = "أنت بالفعل مشترك",
+                            text = tr("أنت بالفعل مشترك", "Active Subscription"),
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 15.sp,
                             color = Color(0xFF10B981)
                         )
                         Text(
-                            text = "${info.planTier.displayTitle} • ${info.code}",
+                            text = "$planTitle • ${info.code}",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
                             fontFamily = FontFamily.Monospace
                         )
                     }
                 }
-                Surface(
-                    color = Color(0xFF10B981).copy(alpha = 0.12f),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Text(
-                        text = "الكود ساري",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF10B981),
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (info.isTrial) {
+                        Surface(
+                            color = Color(0xFFF59E0B).copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = tr("تجريبي", "Trial"),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFF59E0B),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    Surface(
+                        color = Color(0xFF10B981).copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = tr("الكود ساري", "Valid"),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF10B981),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
             Text(
-                text = "المدة المتبقية قبل انتهاء الاشتراك:",
+                text = tr("المدة المتبقية قبل انتهاء الاشتراك:", "Time remaining:"),
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
@@ -1589,13 +2077,17 @@ fun SubscriptionStatusCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(text = if (info.deletedContacts > 0) "الاستهلاك الفعلي:" else "حفظ العملاء:", fontSize = 12.sp, color = Color.Gray)
+                Text(
+                    text = if (info.deletedContacts > 0) tr("الاستهلاك الفعلي:", "Effective Usage:") else tr("حفظ العملاء:", "Saved Contacts:"),
+                    fontSize = 12.sp,
+                    color = Color.Gray
+                )
                 val max = info.maxContacts
                 Text(
                     text = if (max != null && max > 0) {
-                        "${info.usedContacts} / $max جهة اتصال"
+                        tr("${info.usedContacts} / $max جهة اتصال", "${info.usedContacts} / $max contacts")
                     } else {
-                        "فعّال خلال مدة الاشتراك (${info.usedContacts} محفوظ)"
+                        tr("فعّال خلال مدة الاشتراك (${info.usedContacts} محفوظ)", "Active (${info.usedContacts} saved)")
                     },
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
@@ -1614,7 +2106,10 @@ fun SubscriptionStatusCard(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "يشمل المحفوظ حالياً + المحذوف والمصدّر بعد الحفظ",
+                    text = tr(
+                        "يشمل المحفوظ حالياً + المحذوف والمصدّر بعد الحفظ",
+                        "Includes currently saved + deleted/exported records"
+                    ),
                     fontSize = 10.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
                 )
@@ -1624,25 +2119,28 @@ fun SubscriptionStatusCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(text = "نوع الباقة:", fontSize = 12.sp, color = Color.Gray)
+                Text(text = tr("نوع الباقة:", "Plan Tier:"), fontSize = 12.sp, color = Color.Gray)
                 Text(
-                    text = info.planTier.displayTitle,
+                    text = planTitle,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary
                 )
             }
             Spacer(modifier = Modifier.height(6.dp))
-            val expiryFormatted = remember(info.expiresAt) {
+            val expiryFormatted = remember(info.expiresAt, appLanguage) {
                 info.expiresAt?.let {
-                    java.text.SimpleDateFormat("yyyy/MM/dd - HH:mm", java.util.Locale("ar")).format(java.util.Date(it))
-                } ?: "غير محدد"
+                    java.text.SimpleDateFormat(
+                        "yyyy/MM/dd - HH:mm",
+                        if (appLanguage == AppLanguage.ARABIC) java.util.Locale("ar") else java.util.Locale.ENGLISH
+                    ).format(java.util.Date(it))
+                } ?: trText(appLanguage, "غير محدد", "Unspecified")
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(text = "ينتهي في:", fontSize = 12.sp, color = Color.Gray)
+                Text(text = tr("ينتهي في:", "Expires on:"), fontSize = 12.sp, color = Color.Gray)
                 Text(
                     text = expiryFormatted,
                     fontSize = 12.sp,
@@ -1655,12 +2153,12 @@ fun SubscriptionStatusCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(text = "معرف الجهاز / المستخدم:", fontSize = 12.sp, color = Color.Gray)
+                Text(text = tr("المدة المستغرقة:", "Elapsed:"), fontSize = 12.sp, color = Color.Gray)
                 Text(
-                    text = info.boundUserId,
+                    text = formatElapsedDuration(info.activatedAt, nowMillis),
                     fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
                 )
             }
             Spacer(modifier = Modifier.height(8.dp))
@@ -1671,9 +2169,9 @@ fun SubscriptionStatusCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(text = "دعم الإدارة:", fontSize = 12.sp, color = Color.Gray)
+                Text(text = tr("دعم الإدارة:", "Admin Support:"), fontSize = 12.sp, color = Color.Gray)
                 TextButton(
-                    onClick = { copyToClipboard(context, "رقم الإدارة", adminPhoneDisplay) },
+                    onClick = { copyToClipboard(context, trText(appLanguage, "رقم الإدارة", "Admin Phone"), adminPhoneDisplay, appLanguage) },
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
                 ) {
                     Text(
@@ -1717,10 +2215,10 @@ private fun CountdownSegmentsRow(parts: CountdownParts, accentColor: Color) {
             .testTag("subscription_countdown_timer"),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        CountdownUnitBox(value = parts.days, unit = "يوم", accentColor = accentColor, modifier = Modifier.weight(1f))
-        CountdownUnitBox(value = parts.hours, unit = "ساعة", accentColor = accentColor, modifier = Modifier.weight(1f))
-        CountdownUnitBox(value = parts.minutes, unit = "دقيقة", accentColor = accentColor, modifier = Modifier.weight(1f))
-        CountdownUnitBox(value = parts.seconds, unit = "ثانية", accentColor = accentColor, modifier = Modifier.weight(1f))
+        CountdownUnitBox(value = parts.days, unit = tr("يوم", "Days"), accentColor = accentColor, modifier = Modifier.weight(1f))
+        CountdownUnitBox(value = parts.hours, unit = tr("ساعة", "Hrs"), accentColor = accentColor, modifier = Modifier.weight(1f))
+        CountdownUnitBox(value = parts.minutes, unit = tr("دقيقة", "Min"), accentColor = accentColor, modifier = Modifier.weight(1f))
+        CountdownUnitBox(value = parts.seconds, unit = tr("ثانية", "Sec"), accentColor = accentColor, modifier = Modifier.weight(1f))
     }
 }
 
@@ -1767,14 +2265,26 @@ private fun resolveUrgencyColor(expiresAt: Long?, now: Long): Color {
     }
 }
 
-private fun resolveUrgencyMessage(expiresAt: Long?, now: Long): String? {
-    if (expiresAt == null) return "انتهت مدة الاشتراك الحالية."
+private fun resolveUrgencyMessage(
+    expiresAt: Long?,
+    now: Long,
+    language: AppLanguage = AppLanguage.systemDefault()
+): String? {
+    if (expiresAt == null) return trText(language, "انتهت مدة الاشتراك الحالية.", "Current subscription has expired.")
     val diff = expiresAt - now
-    if (diff <= 0L) return "انتهت مدة الاشتراك الحالية."
+    if (diff <= 0L) return trText(language, "انتهت مدة الاشتراك الحالية.", "Current subscription has expired.")
     val hours = diff / 3_600_000L
     return when {
-        hours <= 24L -> "تنبيه عاجل: تبقّى أقل من 24 ساعة على انتهاء الاشتراك!"
-        hours <= 24L * 7L -> "تنبيه: اشتراكك ينتهي خلال أقل من 7 أيام. بادر بالتجديد قبل التوقف."
+        hours <= 24L -> trText(
+            language,
+            "تنبيه عاجل: تبقّى أقل من 24 ساعة على انتهاء الاشتراك!",
+            "Urgent: Less than 24 hours left on your subscription!"
+        )
+        hours <= 24L * 7L -> trText(
+            language,
+            "تنبيه: اشتراكك ينتهي خلال أقل من 7 أيام. بادر بالتجديد قبل التوقف.",
+            "Reminder: Your subscription expires in under 7 days."
+        )
         else -> null
     }
 }
@@ -1805,7 +2315,7 @@ private fun IdentityInfoRow(
                 IconButton(onClick = onCopy, modifier = Modifier.size(28.dp)) {
                     Icon(
                         imageVector = Icons.Filled.ContentCopy,
-                        contentDescription = "نسخ $label",
+                        contentDescription = tr("نسخ $label", "Copy $label"),
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(15.dp)
                     )
@@ -1815,10 +2325,19 @@ private fun IdentityInfoRow(
     }
 }
 
-fun copyToClipboard(context: Context, label: String, text: String) {
+fun copyToClipboard(
+    context: Context,
+    label: String,
+    text: String,
+    language: AppLanguage = AppLanguage.systemDefault()
+) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     cm?.setPrimaryClip(ClipData.newPlainText(label, text))
-    Toast.makeText(context, "تم نسخ $label", Toast.LENGTH_SHORT).show()
+    Toast.makeText(
+        context,
+        trText(language, "تم نسخ $label", "Copied $label"),
+        Toast.LENGTH_SHORT
+    ).show()
 }
 
 fun formatRemainingDuration(expiresAt: Long?, isLifetime: Boolean, now: Long): String {
@@ -1829,5 +2348,20 @@ fun formatRemainingDuration(expiresAt: Long?, isLifetime: Boolean, now: Long): S
         parts.days > 0 -> "${parts.days} يوم و ${parts.hours} ساعة و ${parts.minutes} دقيقة"
         parts.hours > 0 -> "${parts.hours} ساعة و ${parts.minutes} دقيقة و ${parts.seconds} ثانية"
         else -> "${parts.minutes} دقيقة و ${parts.seconds} ثانية"
+    }
+}
+
+fun formatElapsedDuration(activatedAt: Long?, now: Long): String {
+    if (activatedAt == null || activatedAt <= 0L) return "غير متوفر"
+    val diff = (now - activatedAt).coerceAtLeast(0L)
+    val totalSeconds = diff / 1000L
+    val days = totalSeconds / 86_400L
+    val hours = (totalSeconds % 86_400L) / 3_600L
+    val minutes = (totalSeconds % 3_600L) / 60L
+    val seconds = totalSeconds % 60L
+    return when {
+        days > 0 -> "$days يوم و $hours ساعة و $minutes دقيقة"
+        hours > 0 -> "$hours ساعة و $minutes دقيقة و $seconds ثانية"
+        else -> "$minutes دقيقة و $seconds ثانية"
     }
 }

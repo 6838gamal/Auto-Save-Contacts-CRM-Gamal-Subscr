@@ -1,10 +1,10 @@
-package gamalprojects.autosavecontactscrm.akramalahmadi.receivers
+package gamalsolutions.gamalprojects.autosavecontactscrm.receivers
 
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
-import gamalprojects.autosavecontactscrm.akramalahmadi.services.AutoSaveForegroundService
+import gamalsolutions.gamalprojects.autosavecontactscrm.services.AutoSaveForegroundService
 
 class ServiceRestartReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {

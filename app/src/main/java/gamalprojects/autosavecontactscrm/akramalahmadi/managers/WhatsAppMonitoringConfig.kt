@@ -1,4 +1,4 @@
-package gamalprojects.autosavecontactscrm.akramalahmadi.managers
+package gamalsolutions.gamalprojects.autosavecontactscrm.managers
 
 import android.content.Context
 import android.content.Intent

@@ -1,6 +1,6 @@
 @file:OptIn(ExperimentalMaterial3Api::class)
 
-package gamalprojects.autosavecontactscrm.akramalahmadi.presentation
+package gamalsolutions.gamalprojects.autosavecontactscrm.presentation
 
 import androidx.compose.material3.ExperimentalMaterial3Api
 import android.app.Activity
@@ -13,15 +13,19 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.animation.*
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -40,7 +44,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
@@ -49,11 +52,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import gamalprojects.autosavecontactscrm.akramalahmadi.R
-import gamalprojects.autosavecontactscrm.akramalahmadi.database.Contact
-import gamalprojects.autosavecontactscrm.akramalahmadi.database.LogEntry
-import gamalprojects.autosavecontactscrm.akramalahmadi.managers.PermissionManager
-import gamalprojects.autosavecontactscrm.akramalahmadi.managers.WhatsAppMonitoringConfig
+import gamalsolutions.gamalprojects.autosavecontactscrm.BuildConfig
+import gamalsolutions.gamalprojects.autosavecontactscrm.R
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.Contact
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.LogEntry
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.AppPreferences
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ExistingContactsNamingMode
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.PermissionManager
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SavedContactsRenameScope
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.WhatsAppMonitoringConfig
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RenameMismatchedResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RenameMismatchedStatus
+import gamalsolutions.gamalprojects.autosavecontactscrm.ui.recovery.IdentityRecoveryScreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -64,11 +74,15 @@ fun AutoSaveCrmApp(
     viewModel: CrmViewModel,
     subscriptionViewModel: SubscriptionViewModel = viewModel()
 ) {
-    // Force Arab Arabic RTL LayoutDirection
-    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-        val darkTheme by viewModel.isDarkMode.collectAsStateWithLifecycle()
-        val hasAppAccess by subscriptionViewModel.hasAppAccess.collectAsStateWithLifecycle()
+    val darkTheme by viewModel.isDarkMode.collectAsStateWithLifecycle()
+    val appLanguage by viewModel.appLanguage.collectAsStateWithLifecycle()
+    val hasAppAccess by subscriptionViewModel.hasAppAccess.collectAsStateWithLifecycle()
+    val layoutDirection = if (appLanguage.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
 
+    CompositionLocalProvider(
+        LocalLayoutDirection provides layoutDirection,
+        LocalAppLanguage provides appLanguage
+    ) {
         MaterialTheme(
             colorScheme = if (darkTheme) {
                 darkColorScheme(
@@ -95,17 +109,29 @@ fun AutoSaveCrmApp(
             },
             content = {
                 val currentScreen by viewModel.currentScreen.collectAsStateWithLifecycle()
+                val pendingRecoverySecret by subscriptionViewModel.pendingRecoverySecretDialog.collectAsStateWithLifecycle()
+                val needsMigrationPrompt by subscriptionViewModel.needsAccountMigrationPrompt.collectAsStateWithLifecycle()
+                val isSubmittingMigration by subscriptionViewModel.isSubmittingMigration.collectAsStateWithLifecycle()
+                val migrationError by subscriptionViewModel.migrationError.collectAsStateWithLifecycle()
+                val shouldShowStartupAccountPrompt by subscriptionViewModel.shouldShowStartupAccountPrompt.collectAsStateWithLifecycle()
+                val isSubmittingStartupAccount by subscriptionViewModel.isSubmittingStartupAccount.collectAsStateWithLifecycle()
+                val startupAccountError by subscriptionViewModel.startupAccountError.collectAsStateWithLifecycle()
+                val startupAccountConflictDetected by subscriptionViewModel.startupAccountConflictDetected.collectAsStateWithLifecycle()
 
                 // Auto-lock immediately if 100 free contacts are reached or subscription expires/is revoked
                 LaunchedEffect(hasAppAccess, currentScreen) {
                     if (currentScreen != Screen.SPLASH &&
                         currentScreen != Screen.SUBSCRIPTION_GATE &&
+                        // currentScreen != Screen.ACCOUNT_RECOVERY &&
+                        currentScreen != Screen.IDENTITY_RECOVERY &&
                         !hasAppAccess
                     ) {
                         viewModel.stopMonitoring()
                         viewModel.navigateTo(Screen.SUBSCRIPTION_GATE)
                     }
                 }
+
+                val context = LocalContext.current
 
                 when (currentScreen) {
                     Screen.SPLASH -> {
@@ -130,9 +156,71 @@ fun AutoSaveCrmApp(
                                     viewModel.navigateTo(Screen.DASHBOARD)
                                 }
                             },
+                            // تم تعليق الشاشة المستقلة لكود الاستعادة فقط لصالح شاشة الاستعادة الموحدة (الإيميل/الجوال + كود الاستعادة)
+                            onOpenRecovery = null,
+                            onOpenIdentityRecovery = {
+                                viewModel.navigateTo(Screen.IDENTITY_RECOVERY)
+                            },
                             onUnlocked = {
                                 viewModel.navigateTo(Screen.DASHBOARD)
                                 viewModel.tryStartMonitoringAutomatically()
+                            }
+                        )
+                    }
+                    /*
+                    Screen.ACCOUNT_RECOVERY if !hasAppAccess -> {
+                        Scaffold(
+                            topBar = {
+                                CenterAlignedTopAppBar(
+                                    title = {
+                                        Text(
+                                            text = tr("استعادة الحساب", "Recover Account"),
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 18.sp
+                                        )
+                                    }
+                                )
+                            }
+                        ) { innerPadding ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(innerPadding)
+                                    .background(MaterialTheme.colorScheme.background)
+                            ) {
+                                AccountRecoveryScreen(
+                                    subscriptionViewModel = subscriptionViewModel,
+                                    canNavigateBack = true,
+                                    onBack = { viewModel.navigateTo(Screen.SUBSCRIPTION_GATE) },
+                                    onReactivated = {
+                                        viewModel.navigateTo(Screen.DASHBOARD)
+                                        viewModel.tryStartMonitoringAutomatically()
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    */
+                    Screen.IDENTITY_RECOVERY if !hasAppAccess -> {
+                        IdentityRecoveryScreen(
+                            showTopBar = true,
+                            onSuccess = { oldUserId ->
+                                Toast.makeText(
+                                    context,
+                                    trText(appLanguage, "تم استعادة هويتك: $oldUserId", "Identity restored: $oldUserId"),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                subscriptionViewModel.onIdentityRecovered(oldUserId) {
+                                    if (subscriptionViewModel.hasAppAccess.value) {
+                                        viewModel.navigateTo(Screen.DASHBOARD)
+                                        viewModel.tryStartMonitoringAutomatically()
+                                    } else {
+                                        viewModel.navigateTo(Screen.SUBSCRIPTION_GATE)
+                                    }
+                                }
+                            },
+                            onSkip = {
+                                viewModel.navigateTo(Screen.SUBSCRIPTION_GATE)
                             }
                         )
                     }
@@ -144,6 +232,71 @@ fun AutoSaveCrmApp(
                         )
                     }
                 }
+
+                if (pendingRecoverySecret != null) {
+                    RecoverySecretOneTimeDialog(
+                        secret = pendingRecoverySecret.orEmpty(),
+                        onConfirmSaved = { subscriptionViewModel.confirmRecoverySecretSaved() }
+                    )
+                } else if (needsMigrationPrompt &&
+                    currentScreen != Screen.SPLASH &&
+                    // currentScreen != Screen.ACCOUNT_RECOVERY &&
+                    currentScreen != Screen.IDENTITY_RECOVERY
+                ) {
+                    ExistingAccountMigrationDialog(
+                        errorMessage = migrationError,
+                        isSubmitting = isSubmittingMigration,
+                        onInputChanged = { subscriptionViewModel.clearMigrationError() },
+                        onSubmit = { input -> subscriptionViewModel.submitExistingUserMigration(input) }
+                    )
+                } else if (shouldShowStartupAccountPrompt &&
+                    currentScreen != Screen.SPLASH &&
+                    currentScreen != Screen.SUBSCRIPTION_GATE &&
+                    currentScreen != Screen.IDENTITY_RECOVERY
+                ) {
+                    StartupRecoveryAccountDialog(
+                        errorMessage = startupAccountError,
+                        isSubmitting = isSubmittingStartupAccount,
+                        onInputChanged = { subscriptionViewModel.clearStartupAccountError() },
+                        onSubmit = { isEmail, email, countryCode, phone ->
+                            subscriptionViewModel.submitStartupRecoveryAccount(
+                                isEmailMode = isEmail,
+                                emailInput = email,
+                                countryCodeInput = countryCode,
+                                phoneInput = phone,
+                                onDeferredOffline = { reason ->
+                                    Toast.makeText(
+                                        context,
+                                        trText(
+                                            appLanguage,
+                                            reason,
+                                            "No internet connection. App access is allowed, and your email/phone will NOT be saved locally until verified online."
+                                        ),
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            ) { synced ->
+                                Toast.makeText(
+                                    context,
+                                    trText(
+                                        appLanguage,
+                                        if (synced) "تم التحقق من الحساب وحفظه وتأمينه بنجاح."
+                                        else "تم الحفظ.",
+                                        if (synced) "Account recovery contact verified, saved & secured."
+                                        else "Saved."
+                                    ),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        onDismissForever = { subscriptionViewModel.dismissStartupAccountPromptForever() },
+                        showRecoveryAction = startupAccountConflictDetected,
+                        onNavigateToRecovery = {
+                            subscriptionViewModel.clearStartupAccountError()
+                            viewModel.navigateTo(Screen.IDENTITY_RECOVERY)
+                        }
+                    )
+                }
             }
         )
     }
@@ -151,9 +304,7 @@ fun AutoSaveCrmApp(
 
 @Composable
 fun SplashScreen(onFinished: () -> Unit) {
-    var startProgress by remember { mutableStateOf(false) }
     LaunchedEffect(key1 = true) {
-        startProgress = true
         delay(2200)
         onFinished()
     }
@@ -163,7 +314,10 @@ fun SplashScreen(onFinished: () -> Unit) {
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    colors = listOf(Color(0xFF0F172A), Color(0xFF1E293B))
+                    colors = listOf(
+                        MaterialTheme.colorScheme.background,
+                        MaterialTheme.colorScheme.surface
+                    )
                 )
             ),
         contentAlignment = Alignment.Center
@@ -175,55 +329,77 @@ fun SplashScreen(onFinished: () -> Unit) {
         ) {
             Surface(
                 modifier = Modifier
-                    .size(164.dp)
-                    .border(2.dp, Color(0xFF10B981), RoundedCornerShape(28.dp)),
+                    .size(width = 208.dp, height = 174.dp)
+                    .border(
+                        width = 2.dp,
+                        brush = Brush.linearGradient(
+                            colors = listOf(Color(0xFF0284C7), Color(0xFF06B6D4))
+                        ),
+                        shape = RoundedCornerShape(28.dp)
+                    ),
                 shape = RoundedCornerShape(28.dp),
                 color = Color.White,
-                shadowElevation = 8.dp
+                shadowElevation = 10.dp
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.brand_logo),
-                    contentDescription = stringResource(id = R.string.brand_logo_desc),
+                    contentDescription = tr("شعار التطبيق", "App Logo"),
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(8.dp)
+                        .padding(6.dp)
                 )
             }
-            
+
             Spacer(modifier = Modifier.height(24.dp))
-            
+
             Text(
-                text = stringResource(id = R.string.app_name),
-                fontSize = 28.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.White,
+                text = tr("جمال للحلول التقنية", "Gamal Tech Solutions"),
+                fontSize = 25.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = MaterialTheme.colorScheme.onBackground,
                 textAlign = TextAlign.Center
             )
-            
-            Spacer(modifier = Modifier.height(8.dp))
-            
+
+            Spacer(modifier = Modifier.height(6.dp))
+
             Text(
-                text = "نظام الـ CRM المتكامل والذكي لحفظ العملاء تلقائياً",
+                text = tr("حفظ الأرقام والعملاء تلقائياً • AutoSave CRM", "AutoSave Contacts CRM"),
                 fontSize = 14.sp,
-                color = Color(0xFF94A3B8),
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
                 textAlign = TextAlign.Center
             )
-            
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = tr(
+                    "نظام الـ CRM المتكامل والذكي لحفظ العملاء تلقائياً",
+                    "Smart integrated CRM to auto-save contacts from every channel"
+                ),
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.72f),
+                textAlign = TextAlign.Center
+            )
+
             Spacer(modifier = Modifier.height(48.dp))
-            
+
             CircularProgressIndicator(
-                color = Color(0xFF10B981),
+                color = MaterialTheme.colorScheme.secondary,
                 strokeWidth = 3.dp,
                 modifier = Modifier.size(40.dp)
             )
-            
+
             Spacer(modifier = Modifier.height(16.dp))
-            
+
             Text(
-                text = "جاري تهيئة التطبيق والتحقق من الاتصال...",
+                text = tr(
+                    "جاري تهيئة التطبيق والتحقق من الاتصال...",
+                    "Initializing app and verifying connection..."
+                ),
                 fontSize = 11.sp,
-                color = Color(0xFF64748B)
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
             )
         }
     }
@@ -242,8 +418,10 @@ fun AppNavigationDrawer(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    // Observe statistics & subscription state
+    // Observe statistics, appearance, language & subscription state
     val totalContacts by viewModel.contactsCount.collectAsStateWithLifecycle()
+    val darkTheme by viewModel.isDarkMode.collectAsStateWithLifecycle()
+    val appLanguage by viewModel.appLanguage.collectAsStateWithLifecycle()
     val activeSubscription by subscriptionViewModel.activeSubscription.collectAsStateWithLifecycle()
     val freeAccessState by subscriptionViewModel.freeAccessState.collectAsStateWithLifecycle()
     val nowMillis by subscriptionViewModel.nowMillis.collectAsStateWithLifecycle()
@@ -256,6 +434,12 @@ fun AppNavigationDrawer(
                 drawerContainerColor = MaterialTheme.colorScheme.background,
                 modifier = Modifier.width(310.dp)
             ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .testTag("navigation_drawer_scroll_column")
+                ) {
                 // Drawer header
                 Box(
                     modifier = Modifier
@@ -269,32 +453,34 @@ fun AppNavigationDrawer(
                 ) {
                     Column {
                         Surface(
-                            modifier = Modifier.size(100.dp),
+                            modifier = Modifier
+                                .size(width = 116.dp, height = 98.dp)
+                                .border(1.5.dp, Color(0xFFE0F2FE), RoundedCornerShape(18.dp)),
                             shape = RoundedCornerShape(18.dp),
                             color = Color.White,
-                            shadowElevation = 4.dp
+                            shadowElevation = 6.dp
                         ) {
                             Image(
                                 painter = painterResource(id = R.drawable.brand_logo),
-                                contentDescription = stringResource(id = R.string.brand_logo_desc),
+                                contentDescription = tr("شعار التطبيق", "App Logo"),
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .padding(6.dp)
+                                    .padding(4.dp)
                             )
                         }
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = stringResource(id = R.string.app_name),
+                            text = tr("جمال للحلول التقنية", "Gamal Tech Solutions"),
                             color = Color.White,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.ExtraBold
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "بناء وإدارة قاعدة العملاء تلقائياً",
+                            text = tr("AutoSave CRM • حفظ وإدارة العملاء تلقائياً", "AutoSave Contacts CRM • Smart Lead Management"),
                             color = Color(0xFFE2E8F0),
-                            fontSize = 12.sp
+                            fontSize = 11.sp
                         )
                     }
                 }
@@ -303,7 +489,8 @@ fun AppNavigationDrawer(
 
                 // Menu items
                 DrawerMenuItem(
-                    label = stringResource(R.string.menu_home),
+                    label = tr("الرئيسية", "Home"),
+                    testTag = "menu_item_home",
                     icon = Icons.Filled.Dashboard,
                     isSelected = currentScreen == Screen.DASHBOARD,
                     onClick = {
@@ -311,9 +498,10 @@ fun AppNavigationDrawer(
                         viewModel.navigateTo(Screen.DASHBOARD)
                     }
                 )
-                
+
                 DrawerMenuItem(
-                    label = stringResource(R.string.menu_contacts),
+                    label = tr("العملاء المحفوظون", "Saved Contacts"),
+                    testTag = "menu_item_contacts",
                     icon = Icons.Filled.People,
                     isSelected = currentScreen == Screen.SAVED_CONTACTS,
                     onClick = {
@@ -323,7 +511,8 @@ fun AppNavigationDrawer(
                 )
 
                 DrawerMenuItem(
-                    label = stringResource(R.string.menu_logs),
+                    label = tr("السجل والتدقيق", "Audit Logs"),
+                    testTag = "menu_item_logs",
                     icon = Icons.Filled.HistoryToggleOff,
                     isSelected = currentScreen == Screen.LOGS,
                     onClick = {
@@ -333,7 +522,8 @@ fun AppNavigationDrawer(
                 )
 
                 DrawerMenuItem(
-                    label = stringResource(R.string.menu_export),
+                    label = tr("التصدير والمشاركة", "Export & Share"),
+                    testTag = "menu_item_export",
                     icon = Icons.Filled.Share,
                     isSelected = currentScreen == Screen.EXPORT,
                     onClick = {
@@ -343,7 +533,8 @@ fun AppNavigationDrawer(
                 )
 
                 DrawerMenuItem(
-                    label = stringResource(R.string.menu_permissions),
+                    label = tr("إدارة الصلاحيات", "Permissions"),
+                    testTag = "menu_item_permissions",
                     icon = Icons.Filled.AdminPanelSettings,
                     isSelected = currentScreen == Screen.PERMISSIONS,
                     onClick = {
@@ -353,7 +544,8 @@ fun AppNavigationDrawer(
                 )
 
                 DrawerMenuItem(
-                    label = stringResource(R.string.menu_settings),
+                    label = tr("الإعدادات", "Settings"),
+                    testTag = "menu_item_settings",
                     icon = Icons.Filled.Settings,
                     isSelected = currentScreen == Screen.SETTINGS,
                     onClick = {
@@ -363,11 +555,51 @@ fun AppNavigationDrawer(
                 )
 
                 DrawerMenuItem(
+                    label = tr("تفاصيل اشتراكي", "My Subscription Details"),
+                    testTag = "menu_item_subscription_details",
+                    icon = Icons.Filled.ReceiptLong,
+                    isSelected = currentScreen == Screen.SUBSCRIPTION_DETAILS,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        viewModel.navigateTo(Screen.SUBSCRIPTION_DETAILS)
+                    }
+                )
+
+                /*
+                 * تم تعليق خيار شاشة كود الاستعادة المستقلة لصالح شاشة الاستعادة عبر الإيميل أو الجوال + كود الاستعادة.
+                DrawerMenuItem(
+                    label = tr("استعادة الحساب", "Recover Account"),
+                    testTag = "menu_item_account_recovery",
+                    icon = Icons.Filled.Restore,
+                    isSelected = currentScreen == Screen.ACCOUNT_RECOVERY,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        viewModel.navigateTo(Screen.ACCOUNT_RECOVERY)
+                    }
+                )
+                */
+
+                DrawerMenuItem(
+                    label = tr("استعادة الهوية بعد الفورمات", "Recover Identity"),
+                    testTag = "menu_item_identity_recovery",
+                    icon = Icons.Filled.ManageAccounts,
+                    isSelected = currentScreen == Screen.IDENTITY_RECOVERY,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        viewModel.navigateTo(Screen.IDENTITY_RECOVERY)
+                    }
+                )
+
+                DrawerMenuItem(
                     label = if (isCurrentlySubscribed) {
-                        "حالة الاشتراك (مشترك بالفعل)"
+                        tr("حالة الاشتراك (مشترك بالفعل)", "Subscription Status (Active)")
                     } else {
-                        "تفعيل الاشتراك (${freeAccessState.remainingContacts} مجاني)"
+                        tr(
+                            "تفعيل الاشتراك (${freeAccessState.remainingContacts} مجاني)",
+                            "Activate Plan (${freeAccessState.remainingContacts} free left)"
+                        )
                     },
+                    testTag = "menu_item_subscription",
                     icon = if (isCurrentlySubscribed) Icons.Filled.Verified else Icons.Filled.VerifiedUser,
                     isSelected = false,
                     onClick = {
@@ -376,10 +608,10 @@ fun AppNavigationDrawer(
                     }
                 )
 
-                Spacer(modifier = Modifier.weight(1f))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 // Footer section
-                Divider(modifier = Modifier.padding(horizontal = 16.dp))
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                 val effectiveUsedCount = if (isCurrentlySubscribed) {
                     activeSubscription?.usedContacts ?: totalContacts
                 } else {
@@ -398,20 +630,23 @@ fun AppNavigationDrawer(
                 ) {
                     if (deletedCount > 0) {
                         Text(
-                            text = "المحفوظ حالياً: $totalContacts",
+                            text = tr("المحفوظ حالياً: $totalContacts", "Currently Saved: $totalContacts"),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "المحسوب فعلياً: $effectiveUsedCount (محذوف: $deletedCount)",
+                            text = tr(
+                                "المحسوب فعلياً: $effectiveUsedCount (محذوف: $deletedCount)",
+                                "Effective Usage: $effectiveUsedCount (Deleted: $deletedCount)"
+                            ),
                             fontSize = 11.sp,
                             color = Color(0xFFF59E0B)
                         )
                     } else {
                         Text(
-                            text = "إجمالي العملاء: $totalContacts",
+                            text = tr("إجمالي العملاء: $totalContacts", "Total Contacts: $totalContacts"),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary
@@ -419,10 +654,11 @@ fun AppNavigationDrawer(
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "الإصدار v1.0.0",
+                        text = tr("الإصدار v${BuildConfig.VERSION_NAME}", "Version v${BuildConfig.VERSION_NAME}"),
                         fontSize = 11.sp,
                         color = Color.Gray
                     )
+                }
                 }
             }
         }
@@ -433,12 +669,15 @@ fun AppNavigationDrawer(
                     title = {
                         Text(
                             text = when (currentScreen) {
-                                Screen.DASHBOARD -> stringResource(R.string.title_dashboard)
-                                Screen.SAVED_CONTACTS -> stringResource(R.string.title_saved_contacts)
-                                Screen.LOGS -> stringResource(R.string.title_logs)
-                                Screen.EXPORT -> stringResource(R.string.title_export)
-                                Screen.PERMISSIONS -> stringResource(R.string.title_permissions)
-                                Screen.SETTINGS -> stringResource(R.string.title_settings)
+                                Screen.DASHBOARD -> tr("لوحة التحكم", "Dashboard")
+                                Screen.SAVED_CONTACTS -> tr("العملاء المحفوظون", "Saved Contacts")
+                                Screen.LOGS -> tr("سجلات النظام", "System Logs")
+                                Screen.EXPORT -> tr("تصدير ومشاركة الجهات", "Export & Share")
+                                Screen.PERMISSIONS -> tr("إدارة الصلاحيات", "Permissions")
+                                Screen.SETTINGS -> tr("الإعدادات", "Settings")
+                                Screen.SUBSCRIPTION_DETAILS -> tr("تفاصيل اشتراكي", "Subscription Details")
+                                // Screen.ACCOUNT_RECOVERY -> tr("استعادة الحساب", "Account Recovery")
+                                Screen.IDENTITY_RECOVERY -> tr("استعادة الحساب بعد الفورمات", "Identity Recovery")
                                 else -> ""
                             },
                             fontWeight = FontWeight.Bold,
@@ -450,24 +689,45 @@ fun AppNavigationDrawer(
                             onClick = { scope.launch { drawerState.open() } },
                             modifier = Modifier.testTag("drawer_menu_button")
                         ) {
-                            Icon(imageVector = Icons.Filled.Menu, contentDescription = "فتح القائمة الجانبية")
+                            Icon(
+                                imageVector = Icons.Filled.Menu,
+                                contentDescription = tr("فتح القائمة الجانبية", "Open navigation menu")
+                            )
                         }
                     },
                     actions = {
+                        IconButton(
+                            onClick = { viewModel.toggleLanguage() },
+                            modifier = Modifier.testTag("topbar_language_button")
+                        ) {
+                            Text(
+                                text = if (appLanguage == AppLanguage.ARABIC) "EN" else "ع",
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                        }
                         IconButton(
                             onClick = { viewModel.navigateTo(Screen.SUBSCRIPTION_GATE) },
                             modifier = Modifier.testTag("topbar_activate_subscription_button")
                         ) {
                             Icon(
                                 imageVector = if (isCurrentlySubscribed) Icons.Filled.Verified else Icons.Filled.VpnKey,
-                                contentDescription = if (isCurrentlySubscribed) "أنت بالفعل مشترك" else "مباشرة التفعيل والاشتراك",
+                                contentDescription = if (isCurrentlySubscribed) {
+                                    tr("أنت بالفعل مشترك", "Already subscribed")
+                                } else {
+                                    tr("مباشرة التفعيل والاشتراك", "Activate subscription")
+                                },
                                 tint = MaterialTheme.colorScheme.primary
                             )
                         }
-                        IconButton(onClick = { viewModel.toggleTheme() }) {
+                        IconButton(
+                            onClick = { viewModel.toggleTheme() },
+                            modifier = Modifier.testTag("topbar_theme_button")
+                        ) {
                             Icon(
-                                imageVector = if (viewModel.isDarkMode.value) Icons.Filled.LightMode else Icons.Filled.DarkMode,
-                                contentDescription = "تبديل المظهر"
+                                imageVector = if (darkTheme) Icons.Filled.LightMode else Icons.Filled.DarkMode,
+                                contentDescription = tr("تبديل المظهر", "Toggle Dark/Light Mode")
                             )
                         }
                     },
@@ -491,6 +751,36 @@ fun AppNavigationDrawer(
                     Screen.EXPORT -> ExportScreen(viewModel)
                     Screen.PERMISSIONS -> PermissionsScreen(viewModel)
                     Screen.SETTINGS -> SettingsScreen(viewModel, subscriptionViewModel)
+                    Screen.SUBSCRIPTION_DETAILS -> SubscriptionDetailsScreen(
+                        subscriptionViewModel = subscriptionViewModel,
+                        onOpenRecovery = null,
+                        onOpenIdentityRecovery = { viewModel.navigateTo(Screen.IDENTITY_RECOVERY) },
+                        onNavigateBack = { viewModel.navigateTo(Screen.DASHBOARD) }
+                    )
+                    /*
+                    Screen.ACCOUNT_RECOVERY -> AccountRecoveryScreen(
+                        subscriptionViewModel = subscriptionViewModel,
+                        canNavigateBack = true,
+                        onBack = { viewModel.navigateTo(Screen.SETTINGS) },
+                        onReactivated = { viewModel.navigateTo(Screen.DASHBOARD) }
+                    )
+                    */
+                    Screen.IDENTITY_RECOVERY -> IdentityRecoveryScreen(
+                        showTopBar = false,
+                        onSuccess = { oldUserId ->
+                            Toast.makeText(
+                                context,
+                                trText(appLanguage, "تم استعادة هويتك: $oldUserId", "Identity restored: $oldUserId"),
+                                Toast.LENGTH_LONG
+                            ).show()
+                            subscriptionViewModel.onIdentityRecovered(oldUserId) {
+                                viewModel.navigateTo(Screen.SETTINGS)
+                            }
+                        },
+                        onSkip = {
+                            viewModel.navigateTo(Screen.SETTINGS)
+                        }
+                    )
                     else -> {}
                 }
             }
@@ -501,6 +791,7 @@ fun AppNavigationDrawer(
 @Composable
 fun DrawerMenuItem(
     label: String,
+    testTag: String,
     icon: ImageVector,
     isSelected: Boolean,
     onClick: () -> Unit
@@ -521,7 +812,7 @@ fun DrawerMenuItem(
         modifier = Modifier
             .padding(horizontal = 12.dp, vertical = 2.dp)
             .height(52.dp)
-            .testTag("menu_item_${label.replace(" ", "_").lowercase()}")
+            .testTag(testTag)
     )
 }
 
@@ -531,9 +822,11 @@ fun DashboardScreen(
     subscriptionViewModel: SubscriptionViewModel
 ) {
     val context = LocalContext.current
+    val appLanguage = LocalAppLanguage.current
     val totalContacts by viewModel.contactsCount.collectAsStateWithLifecycle()
     val latestContact by viewModel.latestContact.collectAsStateWithLifecycle()
     val isRunning by viewModel.isServiceRunning.collectAsStateWithLifecycle()
+    val contactPrefix by viewModel.contactNamePrefix.collectAsStateWithLifecycle()
     val activeSubscription by subscriptionViewModel.activeSubscription.collectAsStateWithLifecycle()
     val freeAccessState by subscriptionViewModel.freeAccessState.collectAsStateWithLifecycle()
     val dbStatus by subscriptionViewModel.dbConnectionStatus.collectAsStateWithLifecycle()
@@ -574,14 +867,18 @@ fun DashboardScreen(
                 )
             }
         }
-        if (dbStatus !is gamalprojects.autosavecontactscrm.akramalahmadi.repositories.DbConnectionStatus.Checking) {
+        if (dbStatus !is gamalsolutions.gamalprojects.autosavecontactscrm.repositories.DbConnectionStatus.Checking) {
             item {
                 ServerConnectionBadgeCard(
                     dbStatus = dbStatus,
                     isBusy = isRefreshingDb,
                     onRetrySync = {
                         subscriptionViewModel.syncConnectionAndUserData(onAutoUnlocked = {
-                            Toast.makeText(context, "تم تفعيل اشتراكك بنجاح!", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                trText(appLanguage, "تم تفعيل اشتراكك بنجاح!", "Subscription activated successfully!"),
+                                Toast.LENGTH_SHORT
+                            ).show()
                         })
                     }
                 )
@@ -604,7 +901,7 @@ fun DashboardScreen(
                     ) {
                         Column {
                             Text(
-                                text = stringResource(id = R.string.stat_service_status),
+                                text = tr("حالة الخدمة", "Service Status"),
                                 fontSize = 14.sp,
                                 color = Color.Gray
                             )
@@ -618,7 +915,11 @@ fun DashboardScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = if (isRunning) stringResource(id = R.string.stat_running) else stringResource(id = R.string.stat_stopped),
+                                    text = if (isRunning) {
+                                        tr("رصد نشط بالخلفية", "Active in Background")
+                                    } else {
+                                        tr("متوقفة", "Stopped")
+                                    },
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 16.sp,
                                     color = if (isRunning) Color(0xFF10B981) else Color.Red
@@ -644,7 +945,10 @@ fun DashboardScreen(
                             Icon(imageVector = Icons.Filled.Warning, contentDescription = null, tint = Color.Red)
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "يرجى منح صلاحيات التشغيل لتفعيل التتبع المتكامل.",
+                                text = tr(
+                                    "يرجى منح صلاحيات التشغيل لتفعيل التتبع المتكامل.",
+                                    "Please grant runtime permissions to enable full monitoring."
+                                ),
                                 color = Color.Red,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold
@@ -692,13 +996,16 @@ fun DashboardScreen(
                             Icon(imageVector = Icons.Filled.People, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         }
                         Spacer(modifier = Modifier.height(12.dp))
-                        Text(text = stringResource(R.string.stat_saved_contacts), fontSize = 12.sp, color = Color.Gray)
+                        Text(text = tr("إجمالي العملاء", "Total Contacts"), fontSize = 12.sp, color = Color.Gray)
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(text = "$totalContacts", fontSize = 24.sp, fontWeight = FontWeight.Bold)
                         if (dashDeleted > 0) {
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
-                                text = "محسوب فعلياً: $dashEffective • محذوف: $dashDeleted",
+                                text = tr(
+                                    "محسوب فعلياً: $dashEffective • محذوف: $dashDeleted",
+                                    "Counted: $dashEffective • Deleted: $dashDeleted"
+                                ),
                                 fontSize = 10.sp,
                                 color = Color(0xFFF59E0B),
                                 textAlign = TextAlign.Center
@@ -730,7 +1037,7 @@ fun DashboardScreen(
                             Icon(imageVector = Icons.Filled.PersonAdd, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
                         }
                         Spacer(modifier = Modifier.height(12.dp))
-                        Text(text = stringResource(R.string.stat_latest_contact), fontSize = 12.sp, color = Color.Gray)
+                        Text(text = tr("آخر عميل مضاف", "Latest Contact"), fontSize = 12.sp, color = Color.Gray)
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = latestContact?.name ?: "—",
@@ -751,7 +1058,11 @@ fun DashboardScreen(
                 elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
             ) {
                 Column(modifier = Modifier.padding(18.dp)) {
-                    Text(text = "جاهزية الأنظمة المدمجة", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text(
+                        text = tr("جاهزية الأنظمة المدمجة", "Integrated Channels Readiness"),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
                     Spacer(modifier = Modifier.height(14.dp))
 
                     val waAnyChannelEnabled = waNotifEnabled || waAccessEnabled
@@ -759,33 +1070,42 @@ fun DashboardScreen(
                     val w4bAnyChannelEnabled = w4bNotifEnabled || w4bAccessEnabled
                     val w4bActive = (notifGranted && w4bNotifEnabled) || (accessGranted && w4bAccessEnabled)
 
-                    IntegrationItemRow("مراقبة المكالمات ورسائل الهاتف", permGranted)
+                    IntegrationItemRow(
+                        tr("مراقبة المكالمات ورسائل الهاتف", "Phone Calls & SMS Monitoring"),
+                        permGranted
+                    )
                     Divider(modifier = Modifier.padding(vertical = 8.dp))
                     IntegrationStatusItemRow(
-                        title = "واتساب (رصد الإشعارات والوصول)",
+                        title = tr("واتساب (رصد الإشعارات والوصول)", "WhatsApp (Notifications & Accessibility)"),
                         statusText = when {
-                            waActive -> "مفعل ومستقر"
-                            !waAnyChannelEnabled -> "متوقف يدوياً"
-                            else -> "يحتاج تنشيط"
+                            waActive -> tr("مفعل ومستقر", "Active & Ready")
+                            !waAnyChannelEnabled -> tr("متوقف يدوياً", "Paused Manually")
+                            else -> tr("يحتاج تنشيط", "Needs Activation")
                         },
                         isActive = waActive,
                         isManuallyPaused = !waAnyChannelEnabled && (notifGranted || accessGranted)
                     )
                     Divider(modifier = Modifier.padding(vertical = 8.dp))
                     IntegrationStatusItemRow(
-                        title = "واتساب الأعمال (رصد الإشعارات والوصول)",
+                        title = tr("واتساب الأعمال (رصد الإشعارات والوصول)", "WhatsApp Business (Notifications & Accessibility)"),
                         statusText = when {
-                            w4bActive -> "مفعل ومستقر"
-                            !w4bAnyChannelEnabled -> "متوقف يدوياً"
-                            else -> "يحتاج تنشيط"
+                            w4bActive -> tr("مفعل ومستقر", "Active & Ready")
+                            !w4bAnyChannelEnabled -> tr("متوقف يدوياً", "Paused Manually")
+                            else -> tr("يحتاج تنشيط", "Needs Activation")
                         },
                         isActive = w4bActive,
                         isManuallyPaused = !w4bAnyChannelEnabled && (notifGranted || accessGranted)
                     )
                     Divider(modifier = Modifier.padding(vertical = 8.dp))
-                    IntegrationItemRow("خدمة إمكانية الوصول (Accessibility)", accessGranted)
+                    IntegrationItemRow(
+                        tr("خدمة إمكانية الوصول (Accessibility)", "Accessibility Service"),
+                        accessGranted
+                    )
                     Divider(modifier = Modifier.padding(vertical = 8.dp))
-                    IntegrationItemRow("تحسين استهلاك البطارية (مستبعد)", batteryIgnored)
+                    IntegrationItemRow(
+                        tr("تحسين استهلاك البطارية (مستبعد)", "Battery Optimization Excluded"),
+                        batteryIgnored
+                    )
                 }
             }
         }
@@ -800,10 +1120,18 @@ fun DashboardScreen(
                     Icon(imageVector = Icons.Filled.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Spacer(modifier = Modifier.width(12.dp))
                     Column {
-                        Text(text = "فكرة الحفظ الذكي المدمجة", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary, fontSize = 13.sp)
+                        Text(
+                            text = tr("فكرة الحفظ الذكي المدمجة", "Smart Auto-Save Workflow"),
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontSize = 13.sp
+                        )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "بمجرد وصول أي اتصال أو رسالة SMS أو إشعار واتساب أو واتساب الأعمال لرقم مجهول غير محفوظ على الهاتف، يتم تلقائيًا حفظ الرقم برمز مسلسل (عميل 1، عميل 2...) مع تخصيص مستقل لكل تطبيق.",
+                            text = tr(
+                                "بمجرد وصول أي اتصال أو رسالة SMS أو إشعار واتساب أو واتساب الأعمال لرقم مجهول غير محفوظ على الهاتف، يتم تلقائيًا حفظ الرقم برمز مسلسل ($contactPrefix 1، $contactPrefix 2...) ويمكنك تعديل الاسم الثابت من الإعدادات.",
+                                "Whenever an unknown number arrives via Call, SMS, WhatsApp, or WhatsApp Business, it is automatically saved sequentially ($contactPrefix 1, $contactPrefix 2...). You can customize the naming prefix anytime in Settings."
+                            ),
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.8f),
                             lineHeight = 16.sp
@@ -819,7 +1147,7 @@ fun DashboardScreen(
 fun IntegrationItemRow(title: String, isWorking: Boolean) {
     IntegrationStatusItemRow(
         title = title,
-        statusText = if (isWorking) "مفعل ومستقر" else "يحتاج تنشيط",
+        statusText = if (isWorking) tr("مفعل ومستقر", "Active & Ready") else tr("يحتاج تنشيط", "Needs Activation"),
         isActive = isWorking,
         isManuallyPaused = false
     )
@@ -869,24 +1197,48 @@ fun IntegrationStatusItemRow(
 @Composable
 fun SavedContactsScreen(viewModel: CrmViewModel) {
     val context = LocalContext.current
+    val appLanguage = LocalAppLanguage.current
     val list by viewModel.contacts.collectAsStateWithLifecycle()
+    val allContacts by viewModel.allContacts.collectAsStateWithLifecycle()
     val searchStr by viewModel.searchQuery.collectAsStateWithLifecycle()
     val activeSourceFilter by viewModel.contactFilterSource.collectAsStateWithLifecycle()
+    val activeDateFilter by viewModel.contactDateFilter.collectAsStateWithLifecycle()
+    val isSelectionMode by viewModel.isSelectionMode.collectAsStateWithLifecycle()
+    val selectedIds by viewModel.selectedContactIds.collectAsStateWithLifecycle()
+
+    val selectedContacts = remember(list, allContacts, selectedIds) {
+        allContacts.filter { it.id in selectedIds }
+    }
+    val allVisibleSelected = remember(list, selectedIds) {
+        list.isNotEmpty() && list.all { it.id in selectedIds }
+    }
 
     var showEditDialog by remember { mutableStateOf<Contact?>(null) }
     var showDeleteDialog by remember { mutableStateOf<Contact?>(null) }
+    var showPurgeAllDialog by remember { mutableStateOf(false) }
+    var showDeleteSelectedDialog by remember { mutableStateOf(false) }
+    var showExportSheet by remember { mutableStateOf(false) }
+    var exportSelectedOnly by remember { mutableStateOf(false) }
+    var shareTargetContact by remember { mutableStateOf<Contact?>(null) }
+
+    BackHandler(enabled = isSelectionMode) {
+        viewModel.exitSelectionMode()
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Search bar filled style
         OutlinedTextField(
             value = searchStr,
             onValueChange = { viewModel.setSearchQuery(it) },
-            placeholder = { Text(text = stringResource(id = R.string.action_search)) },
+            placeholder = { Text(text = tr("بحث عن عميل...", "Search contacts...")) },
             leadingIcon = { Icon(imageVector = Icons.Filled.Search, contentDescription = null) },
             trailingIcon = {
                 if (searchStr.isNotEmpty()) {
                     IconButton(onClick = { viewModel.setSearchQuery("") }) {
-                        Icon(imageVector = Icons.Filled.Close, contentDescription = null)
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = tr("مسح البحث", "Clear search")
+                        )
                     }
                 }
             },
@@ -902,29 +1254,219 @@ fun SavedContactsScreen(viewModel: CrmViewModel) {
             )
         )
 
-        // Source filter chips for independent WhatsApp / WhatsApp Business / Call / SMS browsing
+        // Source filter chips + quick export/share action
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            val contactSources = listOf("الكل", "واتساب", "واتساب الأعمال", "مكالمة", "رسالة SMS")
-            contactSources.forEach { src ->
-                val selected = src == activeSourceFilter
-                FilterChip(
-                    selected = selected,
-                    onClick = { viewModel.setContactFilterSource(src) },
-                    label = {
-                        Text(
-                            text = src,
-                            fontSize = 11.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
-                        )
-                    },
-                    modifier = Modifier.testTag("contacts_filter_$src")
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val contactSources = listOf("الكل", "واتساب", "واتساب الأعمال", "مكالمة", "رسالة SMS")
+                contactSources.forEach { src ->
+                    val selected = src == activeSourceFilter
+                    FilterChip(
+                        selected = selected,
+                        onClick = { viewModel.setContactFilterSource(src) },
+                        label = {
+                            Text(
+                                text = displaySourceLabel(src, appLanguage),
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                            )
+                        },
+                        modifier = Modifier.testTag("contacts_filter_$src")
+                    )
+                }
+            }
+
+            FilledTonalButton(
+                onClick = {
+                    if (list.isEmpty()) {
+                        Toast.makeText(
+                            context,
+                            trText(appLanguage, "لا توجد جهات اتصال لتصديرها.", "No contacts available to export."),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        exportSelectedOnly = false
+                        showExportSheet = true
+                    }
+                },
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("contacts_quick_export_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Share,
+                    contentDescription = tr("تصدير ومشاركة", "Export & Share"),
+                    modifier = Modifier.size(16.dp)
                 )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = tr("تصدير (${list.size})", "Export (${list.size})"),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        // Interaction date filter chips + Select mode / One-Tap Purge actions
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                ContactDateFilter.entries.forEach { dateFilter ->
+                    val selected = dateFilter == activeDateFilter
+                    FilterChip(
+                        selected = selected,
+                        onClick = { viewModel.setContactDateFilter(dateFilter) },
+                        label = {
+                            Text(
+                                text = tr(dateFilter.labelAr, dateFilter.labelEn),
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                            )
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("contacts_date_filter_${dateFilter.key}")
+                    )
+                }
+            }
+
+            if (list.isNotEmpty() && !isSelectionMode) {
+                FilledTonalButton(
+                    onClick = { viewModel.enterSelectionMode() },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("contacts_enter_select_mode_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Checklist,
+                        contentDescription = tr("تحديد", "Select"),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = tr("تحديد", "Select"),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            OutlinedButton(
+                onClick = { showPurgeAllDialog = true },
+                enabled = allContacts.isNotEmpty(),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error
+                ),
+                border = BorderStroke(
+                    1.dp,
+                    if (allContacts.isNotEmpty()) MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
+                    else Color.Gray.copy(alpha = 0.25f)
+                ),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("contacts_purge_all_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.DeleteSweep,
+                    contentDescription = tr("تفريغ الكل", "Clear All"),
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = tr("تفريغ الكل", "Clear All"),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        // Active multi-selection header bar
+        AnimatedVisibility(visible = isSelectionMode) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .testTag("selection_mode_top_bar")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { viewModel.exitSelectionMode() },
+                            modifier = Modifier.testTag("selection_exit_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = tr("إلغاء التحديد", "Exit selection")
+                            )
+                        }
+                        Text(
+                            text = tr(
+                                "محدد: ${selectedContacts.size} من ${list.size}",
+                                "Selected: ${selectedContacts.size} of ${list.size}"
+                            ),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+
+                    TextButton(
+                        onClick = {
+                            if (allVisibleSelected) {
+                                viewModel.clearContactSelection()
+                            } else {
+                                viewModel.selectAllVisibleContacts(list)
+                            }
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("selection_toggle_all_button")
+                    ) {
+                        Text(
+                            text = if (allVisibleSelected) {
+                                tr("إلغاء الكل", "Clear All")
+                            } else {
+                                tr("تحديد الكل", "Select All")
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
         }
 
@@ -945,7 +1487,10 @@ fun SavedContactsScreen(viewModel: CrmViewModel) {
                     )
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
-                        text = stringResource(id = R.string.msg_empty_contacts),
+                        text = tr(
+                            "لا يوجد عملاء محفوظون حتى الآن. سيتم إضافة العملاء تلقائياً عند تلقي مكالمات، رسائل أو إشعارات واتساب جديدة.",
+                            "No saved contacts yet. Contacts will appear here automatically after calls, SMS, or WhatsApp messages."
+                        ),
                         color = Color.Gray,
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center,
@@ -963,13 +1508,109 @@ fun SavedContactsScreen(viewModel: CrmViewModel) {
                 items(list, key = { it.id }) { contact ->
                     ContactItemCard(
                         contact = contact,
+                        isSelectionMode = isSelectionMode,
+                        isSelected = contact.id in selectedIds,
+                        onToggleSelect = { viewModel.toggleContactSelection(contact.id) },
+                        onLongPress = { viewModel.enterSelectionMode(contact.id) },
+                        onShare = { shareTargetContact = contact },
                         onEdit = { showEditDialog = contact },
                         onDelete = { showDeleteDialog = contact }
                     )
                 }
-                item { Spacer(modifier = Modifier.height(20.dp)) }
+                item { Spacer(modifier = Modifier.height(if (isSelectionMode && selectedContacts.isNotEmpty()) 12.dp else 20.dp)) }
             }
         }
+
+        // Sticky bottom action bar when one or more contacts are selected
+        AnimatedVisibility(visible = isSelectionMode && selectedContacts.isNotEmpty()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 6.dp,
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("selection_bottom_action_bar")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = {
+                            exportSelectedOnly = true
+                            showExportSheet = true
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("selection_export_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = tr("تصدير المحدد (${selectedContacts.size})", "Export (${selectedContacts.size})"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Button(
+                        onClick = { showDeleteSelectedDialog = true },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("selection_delete_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteSweep,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = tr("حذف المحدد (${selectedContacts.size})", "Delete (${selectedContacts.size})"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showExportSheet) {
+        val exportSubset = if (exportSelectedOnly && selectedContacts.isNotEmpty()) selectedContacts else list
+        val exportLabel = if (exportSelectedOnly && selectedContacts.isNotEmpty()) "المحدد" else activeSourceFilter
+        ExportContactsModalSheet(
+            contactsSubset = exportSubset,
+            activeFilterLabel = exportLabel,
+            viewModel = viewModel,
+            onDismiss = {
+                showExportSheet = false
+                exportSelectedOnly = false
+            }
+        )
+    }
+
+    if (shareTargetContact != null) {
+        SingleContactShareModalSheet(
+            contact = shareTargetContact!!,
+            viewModel = viewModel,
+            onDismiss = { shareTargetContact = null }
+        )
     }
 
     // Modal Edit Name Dialog
@@ -977,10 +1618,10 @@ fun SavedContactsScreen(viewModel: CrmViewModel) {
         var tempName by remember { mutableStateOf(showEditDialog!!.name) }
         AlertDialog(
             onDismissRequest = { showEditDialog = null },
-            title = { Text(text = stringResource(R.string.msg_edit_contact_title)) },
+            title = { Text(text = tr("تعديل اسم العميل", "Edit Contact Name")) },
             text = {
                 Column {
-                    Text(text = stringResource(R.string.msg_edit_contact_name_label), fontSize = 13.sp)
+                    Text(text = tr("اسم العميل الجديد:", "New contact name:"), fontSize = 13.sp)
                     Spacer(modifier = Modifier.height(8.dp))
                     OutlinedTextField(
                         value = tempName,
@@ -997,57 +1638,156 @@ fun SavedContactsScreen(viewModel: CrmViewModel) {
                         showEditDialog = null
                     }
                 }) {
-                    Text(text = stringResource(R.string.action_save))
+                    Text(text = tr("حفظ", "Save"))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showEditDialog = null }) {
-                    Text(text = stringResource(R.string.action_cancel))
+                    Text(text = tr("إلغاء", "Cancel"))
                 }
             }
         )
     }
 
-    // Modal Confirm Delete Dialog
+    // Modal Confirm Delete Dialog (with optional Phonebook removal & Blocklist addition)
     if (showDeleteDialog != null) {
+        val target = showDeleteDialog!!
+        var alsoDeleteFromPhone by remember(target.id) { mutableStateOf(false) }
+        var alsoBlock by remember(target.id) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { showDeleteDialog = null },
-            title = { Text(text = stringResource(R.string.msg_delete_confirm_title)) },
-            text = { Text(text = stringResource(R.string.msg_delete_confirm_desc)) },
+            title = { Text(text = tr("حذف عميل", "Delete Contact")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = tr(
+                            "هل أنت متأكد من رغبتك في حذف ${target.name}؟ تنبيه: يبقى الرقم محسوباً ضمن عدد الاستخدام الفعلي لباقتك حتى بعد حذفه.",
+                            "Are you sure you want to delete ${target.name}? Note: This number still counts toward your plan usage."
+                        ),
+                        fontSize = 13.sp
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = alsoDeleteFromPhone,
+                            onCheckedChange = { alsoDeleteFromPhone = it }
+                        )
+                        Text(
+                            text = tr("حذف من دليل الهاتف أيضاً", "Also remove from phonebook"),
+                            fontSize = 12.sp
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = alsoBlock,
+                            onCheckedChange = { alsoBlock = it }
+                        )
+                        Text(
+                            text = tr("إضافة الرقم لقائمة الحظر لمنع حفظه مجدداً", "Add to blocklist to prevent future auto-save"),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            },
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.deleteContact(showDeleteDialog!!)
+                        viewModel.deleteContact(
+                            contact = target,
+                            deleteFromPhonebook = alsoDeleteFromPhone,
+                            alsoBlockNumber = alsoBlock
+                        )
                         showDeleteDialog = null
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color.Red)
+                    colors = ButtonDefaults.buttonColors(containerColor = Color.Red),
+                    modifier = Modifier.heightIn(min = 48.dp)
                 ) {
-                    Text(text = stringResource(R.string.action_delete), color = Color.White)
+                    Text(text = tr("حذف", "Delete"), color = Color.White)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDeleteDialog = null }) {
-                    Text(text = stringResource(R.string.action_cancel))
+                TextButton(
+                    onClick = { showDeleteDialog = null },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text(text = tr("إلغاء", "Cancel"))
                 }
             }
+        )
+    }
+
+    if (showPurgeAllDialog) {
+        PurgeSavedContactsDialog(
+            savedCount = allContacts.size,
+            viewModel = viewModel,
+            onDismiss = { showPurgeAllDialog = false }
+        )
+    }
+
+    if (showDeleteSelectedDialog && selectedContacts.isNotEmpty()) {
+        DeleteSelectedContactsDialog(
+            selectedContacts = selectedContacts,
+            viewModel = viewModel,
+            onDismiss = { showDeleteSelectedDialog = false }
         )
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ContactItemCard(
     contact: Contact,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: () -> Unit = {},
+    onLongPress: () -> Unit = {},
+    onShare: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val sDateFormater = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale("ar"))
+    val appLanguage = LocalAppLanguage.current
+    val sDateFormater = SimpleDateFormat(
+        "yyyy/MM/dd HH:mm",
+        if (appLanguage == AppLanguage.ARABIC) Locale("ar") else Locale.ENGLISH
+    )
     val captureString = sDateFormater.format(Date(contact.timestamp))
+    val avatarBadge = contact.name.filter { it.isDigit() }.ifEmpty {
+        contact.name.trim().take(2).ifEmpty { "#" }
+    }
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isSelected) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+        ),
+        border = if (isSelected) {
+            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+        } else {
+            null
+        },
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
         shape = RoundedCornerShape(14.dp),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                onClick = {
+                    if (isSelectionMode) onToggleSelect()
+                },
+                onLongClick = { onLongPress() }
+            )
+            .testTag("contact_card_${contact.id}")
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
@@ -1055,7 +1795,18 @@ fun ContactItemCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    if (isSelectionMode) {
+                        Checkbox(
+                            checked = isSelected,
+                            onCheckedChange = { onToggleSelect() },
+                            modifier = Modifier.testTag("contact_checkbox_${contact.id}")
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
                     Box(
                         modifier = Modifier
                             .size(42.dp)
@@ -1064,17 +1815,16 @@ fun ContactItemCard(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = contact.name.filter { it.isDigit() },
+                            text = avatarBadge,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary,
-                            fontSize = 16.sp
+                            fontSize = if (avatarBadge.length <= 2) 15.sp else 13.sp
                         )
                     }
                     Spacer(modifier = Modifier.width(12.dp))
                     Column {
                         Text(text = contact.name, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         Spacer(modifier = Modifier.height(2.dp))
-                        // Display Arabic compliant text numbers
                         Text(
                             text = contact.originalPhone,
                             fontSize = 12.sp,
@@ -1084,14 +1834,35 @@ fun ContactItemCard(
                     }
                 }
 
-                // Edit/Delete action row
-                Row {
-                    IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
-                        Icon(imageVector = Icons.Default.Edit, contentDescription = "تعديل", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                    }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
-                        Icon(imageVector = Icons.Default.Delete, contentDescription = "حذف", tint = Color.Red, modifier = Modifier.size(20.dp))
+                // Share / Edit / Delete action row (hidden during multi-select so cards stay focused)
+                if (!isSelectionMode) {
+                    Row {
+                        IconButton(onClick = onShare, modifier = Modifier.size(36.dp)) {
+                            Icon(
+                                imageVector = Icons.Default.Share,
+                                contentDescription = tr("مشاركة", "Share"),
+                                tint = Color(0xFF10B981),
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(2.dp))
+                        IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
+                            Icon(
+                                imageVector = Icons.Default.Edit,
+                                contentDescription = tr("تعديل", "Edit"),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(2.dp))
+                        IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+                            Icon(
+                                imageVector = Icons.Default.Delete,
+                                contentDescription = tr("حذف", "Delete"),
+                                tint = Color.Red,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1130,7 +1901,12 @@ fun ContactItemCard(
                         }
                         Icon(imageVector = icon, contentDescription = null, tint = badgeColor, modifier = Modifier.size(12.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(text = contact.source, color = badgeColor, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = displaySourceLabel(contact.source, appLanguage),
+                            color = badgeColor,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
 
@@ -1138,8 +1914,12 @@ fun ContactItemCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(imageVector = Icons.Default.Loop, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(14.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text(text = "تفاعل: ${contact.interactionCount}", fontSize = 11.sp, color = Color.Gray)
-                    
+                    Text(
+                        text = tr("تفاعل: ${contact.interactionCount}", "Events: ${contact.interactionCount}"),
+                        fontSize = 11.sp,
+                        color = Color.Gray
+                    )
+
                     Spacer(modifier = Modifier.width(10.dp))
                     val isSynced = contact.isSyncedToPhone
                     Icon(
@@ -1150,7 +1930,7 @@ fun ContactItemCard(
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = if (isSynced) "مزامنة الهاتف" else "مكتنز محلياً",
+                        text = if (isSynced) tr("مزامنة الهاتف", "Phone Synced") else tr("مكتنز محلياً", "Saved Locally"),
                         fontSize = 11.sp,
                         color = if (isSynced) Color(0xFF10B981) else Color(0xFFF59E0B)
                     )
@@ -1158,13 +1938,18 @@ fun ContactItemCard(
             }
 
             Spacer(modifier = Modifier.height(8.dp))
-            Text(text = "رُصد: $captureString", fontSize = 10.sp, color = Color.Gray)
+            Text(
+                text = tr("رُصد: $captureString", "Captured: $captureString"),
+                fontSize = 10.sp,
+                color = Color.Gray
+            )
         }
     }
 }
 
 @Composable
 fun LogsScreen(viewModel: CrmViewModel) {
+    val appLanguage = LocalAppLanguage.current
     val auditLogs by viewModel.logs.collectAsStateWithLifecycle()
     val activeFilter by viewModel.logFilterSource.collectAsStateWithLifecycle()
 
@@ -1190,7 +1975,7 @@ fun LogsScreen(viewModel: CrmViewModel) {
                         .testTag("logs_filter_$src")
                 ) {
                     Text(
-                        text = src,
+                        text = displaySourceLabel(src, appLanguage),
                         color = if (selected) Color.White else MaterialTheme.colorScheme.onBackground,
                         fontSize = 11.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
@@ -1212,7 +1997,7 @@ fun LogsScreen(viewModel: CrmViewModel) {
                 TextButton(onClick = { viewModel.clearAllLogs() }) {
                     Icon(imageVector = Icons.Default.DeleteSweep, contentDescription = null, tint = Color.Red)
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(text = "مسح سجلات عمليات التدقيق", color = Color.Red, fontSize = 13.sp)
+                    Text(text = tr("مسح سجلات عمليات التدقيق", "Clear Audit Logs"), color = Color.Red, fontSize = 13.sp)
                 }
             }
         }
@@ -1228,7 +2013,11 @@ fun LogsScreen(viewModel: CrmViewModel) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(imageVector = Icons.Default.HistoryToggleOff, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(64.dp))
                     Spacer(modifier = Modifier.height(12.dp))
-                    Text(text = stringResource(id = R.string.msg_empty_logs), color = Color.Gray, fontSize = 13.sp)
+                    Text(
+                        text = tr("سجل المعالجة فارغ حالياً.", "Audit log is currently empty."),
+                        color = Color.Gray,
+                        fontSize = 13.sp
+                    )
                 }
             }
         } else {
@@ -1239,7 +2028,10 @@ fun LogsScreen(viewModel: CrmViewModel) {
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(auditLogs) { log ->
-                    val sDateFormater = SimpleDateFormat("yyyy/MM/dd HH:mm:ss", Locale("ar"))
+                    val sDateFormater = SimpleDateFormat(
+                        "yyyy/MM/dd HH:mm:ss",
+                        if (appLanguage == AppLanguage.ARABIC) Locale("ar") else Locale.ENGLISH
+                    )
                     val logDate = sDateFormater.format(Date(log.timestamp))
 
                     Card(
@@ -1276,7 +2068,10 @@ fun LogsScreen(viewModel: CrmViewModel) {
                             Text(text = log.details, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f))
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "الهاتف: ${log.phone} | المصدر: ${log.source}",
+                                text = tr(
+                                    "الهاتف: ${log.phone} | المصدر: ${log.source}",
+                                    "Phone: ${log.phone} | Source: ${displaySourceLabel(log.source, appLanguage)}"
+                                ),
                                 fontSize = 10.sp,
                                 color = Color.Gray,
                                 style = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr)
@@ -1291,85 +2086,9 @@ fun LogsScreen(viewModel: CrmViewModel) {
 }
 
 @Composable
-fun ExportScreen(viewModel: CrmViewModel) {
-    val totalContacts by viewModel.contactsCount.collectAsStateWithLifecycle()
-    val context = LocalContext.current
-
-    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(20.dp),
-            elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
-            modifier = Modifier.padding(24.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(64.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(imageVector = Icons.Default.CloudDownload, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(36.dp))
-                }
-                
-                Spacer(modifier = Modifier.height(16.dp))
-                Text(text = "تصدير قاعدة بيانات العملاء", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "قم بتصدير العملاء المحتلين والمسجلين تلقائيًا داخل التطبيق لمشاركتهم بصيغة ملف CSV متوافق بالكامل مع Microsoft Excel وجهات اتصال Google.",
-                    fontSize = 12.sp,
-                    color = Color.Gray,
-                    textAlign = TextAlign.Center,
-                    lineHeight = 18.sp
-                )
-
-                Spacer(modifier = Modifier.height(24.dp))
-                
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(MaterialTheme.colorScheme.background)
-                        .padding(12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(text = "إجمالي السجلات المتاحة:", fontSize = 13.sp)
-                    Text(text = "$totalContacts عملاء", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                }
-
-                Spacer(modifier = Modifier.height(24.dp))
-
-                Button(
-                    onClick = {
-                        if (totalContacts == 0) {
-                            Toast.makeText(context, context.getString(R.string.msg_export_empty), Toast.LENGTH_SHORT).show()
-                        } else {
-                            viewModel.exportContacts()
-                            Toast.makeText(context, context.getString(R.string.msg_export_success), Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("export_csv_button"),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(imageVector = Icons.Default.Share, contentDescription = null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(text = stringResource(id = R.string.menu_export))
-                }
-            }
-        }
-    }
-}
-
-@Composable
 fun PermissionsScreen(viewModel: CrmViewModel) {
     val context = LocalContext.current
+    val appLanguage = LocalAppLanguage.current
 
     val permGranted by viewModel.permissionsGranted.collectAsStateWithLifecycle()
     val notifGranted by viewModel.notificationAccessGranted.collectAsStateWithLifecycle()
@@ -1407,10 +2126,17 @@ fun PermissionsScreen(viewModel: CrmViewModel) {
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(text = "صلاحيات الوصول والتشغيل المتكاملة", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text(
+                        text = tr("صلاحيات الوصول والتشغيل المتكاملة", "Integrated Access & Permissions"),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "تحكم في صلاحيات النظام الأساسية وخصص رصد الإشعارات وإمكانية الوصول لكل من واتساب وواتساب الأعمال بشكل مستقل تماماً.",
+                        text = tr(
+                            "تحكم في صلاحيات النظام الأساسية وخصص رصد الإشعارات وإمكانية الوصول لكل من واتساب وواتساب الأعمال بشكل مستقل تماماً.",
+                            "Manage core Android permissions and customize notification and accessibility monitoring independently for WhatsApp and WhatsApp Business."
+                        ),
                         fontSize = 11.sp,
                         color = Color.Gray,
                         lineHeight = 16.sp
@@ -1422,8 +2148,11 @@ fun PermissionsScreen(viewModel: CrmViewModel) {
         // 1. Android Runtime phone permissions
         item {
             PermissionControlCard(
-                title = "صلاحيات المكالمات، الأسماء والـ SMS",
-                description = "يتطلب قراءة جهات الاتصال للتحقق، وحفظ الأرقام الجديدة، ورصد المكالمات الهاتفية والرسائل النصية الواردة.",
+                title = tr("صلاحيات المكالمات، الأسماء والـ SMS", "Calls, Contacts & SMS Permissions"),
+                description = tr(
+                    "يتطلب قراءة جهات الاتصال للتحقق، وحفظ الأرقام الجديدة، ورصد المكالمات الهاتفية والرسائل النصية الواردة.",
+                    "Required to verify existing contacts, auto-save unknown numbers, and detect incoming calls and SMS messages."
+                ),
                 isGranted = permGranted,
                 onClick = {
                     launcher.launch(PermissionManager.RUNTIME_PERMISSIONS.toTypedArray())
@@ -1434,8 +2163,11 @@ fun PermissionsScreen(viewModel: CrmViewModel) {
         // 2. Notification listener system bridge
         item {
             PermissionControlCard(
-                title = "صلاحية النظام لرصد الإشعارات (Notification Access)",
-                description = "الجسر الأساسي في نظام أندرويد الذي يسمح للتطبيق بقراءة الإشعارات الواردة، ثم تطبيق التخصيص المستقل لكل من واتساب وواتساب الأعمال أدناه.",
+                title = tr("صلاحية النظام لرصد الإشعارات (Notification Access)", "Notification Listener Access"),
+                description = tr(
+                    "الجسر الأساسي في نظام أندرويد الذي يسمح للتطبيق بقراءة الإشعارات الواردة، ثم تطبيق التخصيص المستقل لكل من واتساب وواتساب الأعمال أدناه.",
+                    "Core Android bridge allowing notification capture, governed by the per-app controls below."
+                ),
                 isGranted = notifGranted,
                 onClick = {
                     PermissionManager.openNotificationListenerSettings(context)
@@ -1446,8 +2178,11 @@ fun PermissionsScreen(viewModel: CrmViewModel) {
         // 3. Accessibility Service system bridge
         item {
             PermissionControlCard(
-                title = "خدمة إمكانية الوصول الذكية (Accessibility Service)",
-                description = "تعزز التقاط الأرقام مباشرة من شاشات المحادثات وتعمل وفقاً لإعدادات التفعيل المستقلة لكل تطبيق بالأسفل.",
+                title = tr("خدمة إمكانية الوصول الذكية (Accessibility Service)", "Accessibility Service"),
+                description = tr(
+                    "تعزز التقاط الأرقام مباشرة من شاشات المحادثات وتعمل وفقاً لإعدادات التفعيل المستقلة لكل تطبيق بالأسفل.",
+                    "Captures unknown phone numbers directly from active chat screens based on your independent app toggles below."
+                ),
                 isGranted = accessGranted,
                 onClick = {
                     PermissionManager.openAccessibilitySettings(context)
@@ -1459,14 +2194,17 @@ fun PermissionsScreen(viewModel: CrmViewModel) {
         item {
             Column(modifier = Modifier.padding(top = 4.dp)) {
                 Text(
-                    text = "التخصيص المستقل لتطبيقات واتساب",
+                    text = tr("التخصيص المستقل لتطبيقات واتساب", "Independent WhatsApp App Controls"),
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp,
                     color = MaterialTheme.colorScheme.primary
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "يعمل كل تطبيق بمعزل كامل عن الآخر في الصلاحيات، رصد الإشعارات، والتقاط الواجهة والسجلات.",
+                    text = tr(
+                        "يعمل كل تطبيق بمعزل كامل عن الآخر في الصلاحيات، رصد الإشعارات، والتقاط الواجهة والسجلات.",
+                        "Each app runs completely isolated from the other in monitoring, capture, and audit logs."
+                    ),
                     fontSize = 11.sp,
                     color = Color.Gray
                 )
@@ -1476,7 +2214,7 @@ fun PermissionsScreen(viewModel: CrmViewModel) {
         // Independent WhatsApp (com.whatsapp) card
         item {
             WhatsAppAppControlCard(
-                title = "واتساب (WhatsApp)",
+                title = tr("واتساب (WhatsApp)", "WhatsApp"),
                 packageId = WhatsAppMonitoringConfig.PKG_WHATSAPP,
                 accentColor = Color(0xFF10B981),
                 icon = Icons.Default.ChatBubble,
@@ -1493,7 +2231,11 @@ fun PermissionsScreen(viewModel: CrmViewModel) {
                         WhatsAppMonitoringConfig.PKG_WHATSAPP
                     )
                     if (!opened) {
-                        Toast.makeText(context, "تعذر فتح إعدادات التطبيق", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            context,
+                            trText(appLanguage, "تعذر فتح إعدادات التطبيق", "Unable to open app settings"),
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 },
                 onOpenSystemNotifAccess = {
@@ -1509,7 +2251,7 @@ fun PermissionsScreen(viewModel: CrmViewModel) {
         // Independent WhatsApp Business (com.whatsapp.w4b) card
         item {
             WhatsAppAppControlCard(
-                title = "واتساب الأعمال (WhatsApp Business)",
+                title = tr("واتساب الأعمال (WhatsApp Business)", "WhatsApp Business"),
                 packageId = WhatsAppMonitoringConfig.PKG_WHATSAPP_BUSINESS,
                 accentColor = Color(0xFF0284C7),
                 icon = Icons.Default.Storefront,
@@ -1526,7 +2268,11 @@ fun PermissionsScreen(viewModel: CrmViewModel) {
                         WhatsAppMonitoringConfig.PKG_WHATSAPP_BUSINESS
                     )
                     if (!opened) {
-                        Toast.makeText(context, "تعذر فتح إعدادات التطبيق", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            context,
+                            trText(appLanguage, "تعذر فتح إعدادات التطبيق", "Unable to open app settings"),
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 },
                 onOpenSystemNotifAccess = {
@@ -1542,8 +2288,11 @@ fun PermissionsScreen(viewModel: CrmViewModel) {
         // 4. Battery Ignored
         item {
             PermissionControlCard(
-                title = "استثناء من تحسينات البطارية (Battery Optimizations)",
-                description = "لضمان استقرار عالي ومنع نظام تشغيل الـ Android من إقفال وقتل الخدمة الخلفية للتطبيق بعد إغلاق شاشة الهاتف.",
+                title = tr("استثناء من تحسينات البطارية (Battery Optimizations)", "Battery Optimization Exemption"),
+                description = tr(
+                    "لضمان استقرار عالي ومنع نظام تشغيل الـ Android من إقفال وقتل الخدمة الخلفية للتطبيق بعد إغلاق شاشة الهاتف.",
+                    "Keeps background monitoring reliable and prevents Android from killing the service when the screen is off."
+                ),
                 isGranted = batteryIgnored,
                 onClick = {
                     PermissionManager.requestIgnoreBatteryOptimization(context)
@@ -1626,7 +2375,7 @@ fun WhatsAppAppControlCard(
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = if (isInstalled) "مثبت" else "غير مثبت",
+                        text = if (isInstalled) tr("مثبت", "Installed") else tr("غير مثبت", "Not Installed"),
                         color = if (isInstalled) accentColor else Color.Gray,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
@@ -1648,13 +2397,13 @@ fun WhatsAppAppControlCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(text = "رصد الإشعارات", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text(text = tr("رصد الإشعارات", "Notification Monitoring"), fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = when {
-                                activeNotif -> "• نشط"
-                                !notifMonitoringEnabled -> "• متوقف يدوياً"
-                                else -> "• بانتظار إذن النظام"
+                                activeNotif -> tr("• نشط", "• Active")
+                                !notifMonitoringEnabled -> tr("• متوقف يدوياً", "• Paused")
+                                else -> tr("• بانتظار إذن النظام", "• Awaiting Permission")
                             },
                             fontSize = 10.sp,
                             color = when {
@@ -1665,7 +2414,10 @@ fun WhatsAppAppControlCard(
                         )
                     }
                     Text(
-                        text = "حفظ الأرقام المجهولة من إشعارات هذا التطبيق فقط.",
+                        text = tr(
+                            "حفظ الأرقام المجهولة من إشعارات هذا التطبيق فقط.",
+                            "Save unknown numbers from this app's notifications only."
+                        ),
                         fontSize = 10.sp,
                         color = Color.Gray
                     )
@@ -1690,13 +2442,13 @@ fun WhatsAppAppControlCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(text = "التقاط الشاشة (Accessibility)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Text(text = tr("التقاط الشاشة (Accessibility)", "Screen Capture (Accessibility)"), fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = when {
-                                activeAccess -> "• نشط"
-                                !accessMonitoringEnabled -> "• متوقف يدوياً"
-                                else -> "• بانتظار إذن النظام"
+                                activeAccess -> tr("• نشط", "• Active")
+                                !accessMonitoringEnabled -> tr("• متوقف يدوياً", "• Paused")
+                                else -> tr("• بانتظار إذن النظام", "• Awaiting Permission")
                             },
                             fontSize = 10.sp,
                             color = when {
@@ -1707,7 +2459,10 @@ fun WhatsAppAppControlCard(
                         )
                     }
                     Text(
-                        text = "استخراج الأرقام عند فتح محادثات هذا التطبيق مباشرة.",
+                        text = tr(
+                            "استخراج الأرقام عند فتح محادثات هذا التطبيق مباشرة.",
+                            "Extract unknown numbers when opening chats in this app."
+                        ),
                         fontSize = 10.sp,
                         color = Color.Gray
                     )
@@ -1742,7 +2497,7 @@ fun WhatsAppAppControlCard(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "إشعارات التطبيق",
+                        text = tr("إشعارات التطبيق", "App Notifications"),
                         fontSize = 12.sp,
                         color = accentColor
                     )
@@ -1762,7 +2517,7 @@ fun WhatsAppAppControlCard(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(text = "منح إذن الرصد", fontSize = 12.sp)
+                        Text(text = tr("منح إذن الرصد", "Grant Access"), fontSize = 12.sp)
                     }
                 }
             }
@@ -1789,7 +2544,8 @@ fun PermissionControlCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(text = title, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(text = title, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                Spacer(modifier = Modifier.width(8.dp))
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(12.dp))
@@ -1797,7 +2553,7 @@ fun PermissionControlCard(
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = if (isGranted) "مفعل" else "معطل",
+                        text = if (isGranted) tr("مفعل", "Enabled") else tr("معطل", "Disabled"),
                         color = if (isGranted) Color(0xFF10B981) else Color(0xFFF59E0B),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
@@ -1818,7 +2574,7 @@ fun PermissionControlCard(
                 shape = RoundedCornerShape(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(38.dp)
+                    .height(42.dp)
             ) {
                 Icon(
                     imageVector = if (isGranted) Icons.Default.Check else Icons.Default.Settings,
@@ -1826,7 +2582,7 @@ fun PermissionControlCard(
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Text(text = if (isGranted) "ممنوح بالفعل" else "تعديل الإعداد الآن", fontSize = 12.sp)
+                Text(text = if (isGranted) tr("ممنوح بالفعل", "Already Granted") else tr("تعديل الإعداد الآن", "Configure Now"), fontSize = 12.sp)
             }
         }
     }
@@ -1838,11 +2594,122 @@ fun SettingsScreen(
     subscriptionViewModel: SubscriptionViewModel
 ) {
     val context = LocalContext.current
+    val appLanguage = LocalAppLanguage.current
+    val isFollowingDeviceLanguage by viewModel.isFollowingDeviceLanguage.collectAsStateWithLifecycle()
+    val darkTheme by viewModel.isDarkMode.collectAsStateWithLifecycle()
+    val contactPrefix by viewModel.contactNamePrefix.collectAsStateWithLifecycle()
+    val nextCustomerId by viewModel.nextCustomerId.collectAsStateWithLifecycle()
+    val existingContactsNamingMode by viewModel.existingContactsNamingMode.collectAsStateWithLifecycle()
+    val savedContactsRenameScope by viewModel.savedContactsRenameScope.collectAsStateWithLifecycle()
+    val isRenamingMismatched by viewModel.isRenamingMismatchedContacts.collectAsStateWithLifecycle()
+    var pendingPrefixPolicyPrompt by remember { mutableStateOf<String?>(null) }
+
+    fun showBatchRenameResultToast(result: RenameMismatchedResult) {
+        val message = when (result.status) {
+            RenameMismatchedStatus.MISSING_PERMISSIONS -> trText(
+                appLanguage,
+                "يرجى منح صلاحيات قراءة وتعديل جهات الاتصال أولاً",
+                "Please grant Contacts read/write permissions first"
+            )
+            RenameMismatchedStatus.QUOTA_REACHED -> trText(
+                appLanguage,
+                "تمت إعادة تسمية ${result.renamedCount} جهة وتوقف عند بلوغ حد الباقة",
+                "Renamed ${result.renamedCount} contacts before reaching plan limit"
+            )
+            RenameMismatchedStatus.SUCCESS -> if (result.renamedCount > 0) {
+                trText(
+                    appLanguage,
+                    "تمت إعادة تسمية ${result.renamedCount} جهة اتصال مخالفة للصيغة",
+                    "Renamed ${result.renamedCount} mismatched contacts to app format"
+                )
+            } else {
+                trText(
+                    appLanguage,
+                    "جميع الأرقام المحفوظة تطابق الصيغة الحالية بالفعل",
+                    "All saved contacts already match the app format"
+                )
+            }
+        }
+        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+    }
+
     val activeSubscription by subscriptionViewModel.activeSubscription.collectAsStateWithLifecycle()
     val freeAccessState by subscriptionViewModel.freeAccessState.collectAsStateWithLifecycle()
     val dbStatus by subscriptionViewModel.dbConnectionStatus.collectAsStateWithLifecycle()
     val isRefreshingDb by subscriptionViewModel.isRefreshingIdentity.collectAsStateWithLifecycle()
     val nowMillis by subscriptionViewModel.nowMillis.collectAsStateWithLifecycle()
+    val boundRecoveryContact by subscriptionViewModel.boundRecoveryContact.collectAsStateWithLifecycle()
+    val startupAccountPromptDismissed by subscriptionViewModel.startupAccountPromptDismissed.collectAsStateWithLifecycle()
+    val isSubmittingStartupAccount by subscriptionViewModel.isSubmittingStartupAccount.collectAsStateWithLifecycle()
+    val startupAccountError by subscriptionViewModel.startupAccountError.collectAsStateWithLifecycle()
+    val startupAccountConflictDetected by subscriptionViewModel.startupAccountConflictDetected.collectAsStateWithLifecycle()
+    val startupAccountPromptDeferredForSession by subscriptionViewModel.startupAccountPromptDeferredForSession.collectAsStateWithLifecycle()
+    val identitySnapshot by subscriptionViewModel.identitySnapshot.collectAsStateWithLifecycle()
+
+    pendingPrefixPolicyPrompt?.let { updatedPrefix ->
+        PrefixChangedNamingPolicyDialog(
+            newPrefix = updatedPrefix,
+            onRenameAllSaved = {
+                pendingPrefixPolicyPrompt = null
+                viewModel.applyPrefixNamingChoice(
+                    mode = ExistingContactsNamingMode.RENAME_MISMATCHED,
+                    scope = SavedContactsRenameScope.ALL_SAVED,
+                    runBatchNow = true,
+                    onBatchResult = { showBatchRenameResultToast(it) }
+                )
+            },
+            onRenameIncomingOnly = {
+                pendingPrefixPolicyPrompt = null
+                viewModel.applyPrefixNamingChoice(
+                    mode = ExistingContactsNamingMode.RENAME_MISMATCHED,
+                    scope = SavedContactsRenameScope.INCOMING_ONLY,
+                    runBatchNow = false
+                )
+                Toast.makeText(
+                    context,
+                    trText(
+                        appLanguage,
+                        "سيتم تغيير الأسماء المحفوظة المخالفة فقط للجهات التي تراسلك أو تتصل بك من جديد",
+                        "Mismatched saved contacts will be renamed only when they message or call again"
+                    ),
+                    Toast.LENGTH_LONG
+                ).show()
+            },
+            onKeepNewOnly = {
+                pendingPrefixPolicyPrompt = null
+                viewModel.applyPrefixNamingChoice(
+                    mode = ExistingContactsNamingMode.NEW_ONLY,
+                    scope = savedContactsRenameScope,
+                    runBatchNow = false,
+                    resetCounter = true
+                )
+                Toast.makeText(
+                    context,
+                    trText(
+                        appLanguage,
+                        "تم ضبط الحفظ للجهات الجديدة فقط وبدء العد من: $updatedPrefix 1",
+                        "Configured for new unsaved contacts only; numbering restarted at $updatedPrefix 1"
+                    ),
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDismiss = {
+                pendingPrefixPolicyPrompt = null
+                if (existingContactsNamingMode == ExistingContactsNamingMode.NEW_ONLY) {
+                    viewModel.resetCustomerIdCounter()
+                    Toast.makeText(
+                        context,
+                        trText(
+                            appLanguage,
+                            "تم بدء العد للصيغة الجديدة من: $updatedPrefix 1",
+                            "Numbering for the new format restarted at $updatedPrefix 1"
+                        ),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        )
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -1866,41 +2733,1194 @@ fun SettingsScreen(
                 )
             }
         }
-        if (dbStatus !is gamalprojects.autosavecontactscrm.akramalahmadi.repositories.DbConnectionStatus.Checking) {
+        if (dbStatus !is gamalsolutions.gamalprojects.autosavecontactscrm.repositories.DbConnectionStatus.Checking) {
             item {
                 ServerConnectionBadgeCard(
                     dbStatus = dbStatus,
                     isBusy = isRefreshingDb,
                     onRetrySync = {
                         subscriptionViewModel.syncConnectionAndUserData(onAutoUnlocked = {
-                            Toast.makeText(context, "تم تفعيل اشتراكك بنجاح!", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                trText(appLanguage, "تم تفعيل اشتراكك بنجاح!", "Subscription activated successfully!"),
+                                Toast.LENGTH_SHORT
+                            ).show()
                         })
                     }
                 )
             }
         }
-        // App Style Settings
+
+        // Account Security Contact (Email or Mobile + Country Code): editable if not saved yet, read-only once saved
+        item {
+            AccountRecoveryContactSettingsCard(
+                boundRecoveryContact = boundRecoveryContact,
+                startupPromptDismissed = startupAccountPromptDismissed,
+                errorMessage = startupAccountError,
+                isSubmitting = isSubmittingStartupAccount,
+                onInputChanged = { subscriptionViewModel.clearStartupAccountError() },
+                onSubmit = { isEmail, email, countryCode, phone ->
+                    subscriptionViewModel.submitStartupRecoveryAccount(
+                        isEmailMode = isEmail,
+                        emailInput = email,
+                        countryCodeInput = countryCode,
+                        phoneInput = phone,
+                        onDeferredOffline = { reason ->
+                            Toast.makeText(
+                                context,
+                                trText(
+                                    appLanguage,
+                                    reason,
+                                    "No internet connection. App access is allowed, and your email/phone will NOT be saved locally until verified online."
+                                ),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    ) { synced ->
+                        Toast.makeText(
+                            context,
+                            trText(
+                                appLanguage,
+                                if (synced) "تم التحقق من الحساب وحفظه وتأمينه بنجاح."
+                                else "تم الحفظ.",
+                                if (synced) "Account recovery contact verified, saved & secured."
+                                else "Saved."
+                            ),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                },
+                showRecoveryAction = startupAccountConflictDetected,
+                onNavigateToRecovery = {
+                    subscriptionViewModel.clearStartupAccountError()
+                    viewModel.navigateTo(Screen.IDENTITY_RECOVERY)
+                },
+                startupPromptDeferredOffline = startupAccountPromptDeferredForSession
+            )
+        }
+
+        // Subscription Details & Account Recovery Quick Access Card
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(16.dp)
+                shape = RoundedCornerShape(16.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(text = "إعدادات المظهر", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Security,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("إدارة الحساب واستعادة الاشتراك", "Subscription & Account Recovery"),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "عرض سجل الاشتراك والتواريخ أو استعادة الحساب عبر البريد/الجوال وكود الاستعادة.",
+                                    "View subscription timeline or recover your account via email/phone and recovery code."
+                                ),
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                    }
+
+                    if (identitySnapshot.userId.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_user_id_card")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = tr("معرف المستخدم", "User ID"),
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                    )
+                                    Text(
+                                        text = identitySnapshot.userId,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        style = LocalTextStyle.current.copy(textDirection = TextDirection.Ltr),
+                                        modifier = Modifier.testTag("settings_user_id_text")
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("User ID", identitySnapshot.userId))
+                                        Toast.makeText(
+                                            context,
+                                            trText(appLanguage, "تم نسخ معرف المستخدم: ${identitySnapshot.userId}", "Copied User ID: ${identitySnapshot.userId}"),
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("settings_copy_user_id_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ContentCopy,
+                                        contentDescription = tr("نسخ معرف المستخدم", "Copy user ID"),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(12.dp))
+
+                    Button(
+                        onClick = { viewModel.navigateTo(Screen.SUBSCRIPTION_DETAILS) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_subscription_details_button")
+                    ) {
+                        Icon(Icons.Default.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(tr("تفاصيل اشتراكي", "My Subscription"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+
+                    /*
+                     * تم تعليق زر الشاشة المستقلة لكود الاستعادة فقط لصالح شاشة الاستعادة عبر الإيميل أو الجوال.
+                    OutlinedButton(
+                        onClick = { viewModel.navigateTo(Screen.ACCOUNT_RECOVERY) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_account_recovery_button")
+                    ) {
+                        Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(tr("استعادة الحساب", "Recover Account"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    */
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedButton(
+                        onClick = { viewModel.navigateTo(Screen.IDENTITY_RECOVERY) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_identity_recovery_button")
+                    ) {
+                        Icon(Icons.Default.ManageAccounts, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = tr("استعادة الهوية بعد الفورمات", "Recover Identity After Format"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+
+        // Appearance (Light / Dark Mode) & Language (Arabic / English) Card
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (darkTheme) Icons.Default.DarkMode else Icons.Default.LightMode,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = tr("إعدادات المظهر واللغة", "Appearance & Language"),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // Light / Dark Mode Switch & Quick Chips
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(text = "تشغيل المظهر الداكن (Dark Mode)", fontSize = 13.sp)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("مظهر التطبيق", "Theme Mode"),
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = if (darkTheme) {
+                                    tr("الوضع الليلي (Dark Mode)", "Dark Mode")
+                                } else {
+                                    tr("الوضع النهاري (Light Mode)", "Light Mode")
+                                },
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
                         Switch(
-                            checked = viewModel.isDarkMode.value,
-                            onCheckedChange = { viewModel.toggleTheme() }
+                            checked = darkTheme,
+                            onCheckedChange = { viewModel.setDarkMode(it) },
+                            modifier = Modifier.testTag("switch_dark_mode")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        FilterChip(
+                            selected = !darkTheme,
+                            onClick = { viewModel.setDarkMode(false) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.LightMode,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = tr("نهاري (Light)", "Light Mode"),
+                                    fontSize = 12.sp,
+                                    fontWeight = if (!darkTheme) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("theme_light_option")
+                        )
+                        FilterChip(
+                            selected = darkTheme,
+                            onClick = { viewModel.setDarkMode(true) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.DarkMode,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = tr("ليلي (Dark)", "Dark Mode"),
+                                    fontSize = 12.sp,
+                                    fontWeight = if (darkTheme) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("theme_dark_option")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Divider(color = Color.Gray.copy(alpha = 0.2f))
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // Language Switcher (Device Default / Arabic / English)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Language,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("لغة التطبيق (العربية / English)", "App Language (Arabic / English)"),
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = if (isFollowingDeviceLanguage) {
+                                    tr(
+                                        "يتبع لغة الجهاز تلقائياً (${if (appLanguage == AppLanguage.ARABIC) "العربية" else "English"})",
+                                        "Following device language (${if (appLanguage == AppLanguage.ARABIC) "Arabic" else "English"})"
+                                    )
+                                } else {
+                                    tr("تم تحديد اللغة يدوياً", "Manual language override active")
+                                },
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    FilterChip(
+                        selected = isFollowingDeviceLanguage,
+                        onClick = { viewModel.useDeviceLanguage() },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (isFollowingDeviceLanguage) Icons.Default.Check else Icons.Default.PhoneAndroid,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = tr("لغة الجهاز (تلقائي)", "Device Default (Auto)"),
+                                fontSize = 12.sp,
+                                fontWeight = if (isFollowingDeviceLanguage) FontWeight.Bold else FontWeight.Normal
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("language_device_option")
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        val arabicSelected = !isFollowingDeviceLanguage && appLanguage == AppLanguage.ARABIC
+                        val englishSelected = !isFollowingDeviceLanguage && appLanguage == AppLanguage.ENGLISH
+                        FilterChip(
+                            selected = arabicSelected,
+                            onClick = { viewModel.setLanguage(AppLanguage.ARABIC) },
+                            leadingIcon = if (arabicSelected) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            } else null,
+                            label = {
+                                Text(
+                                    text = "العربية (AR)",
+                                    fontSize = 12.sp,
+                                    fontWeight = if (arabicSelected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("language_arabic_option")
+                        )
+                        FilterChip(
+                            selected = englishSelected,
+                            onClick = { viewModel.setLanguage(AppLanguage.ENGLISH) },
+                            leadingIcon = if (englishSelected) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            } else null,
+                            label = {
+                                Text(
+                                    text = "English (EN)",
+                                    fontSize = 12.sp,
+                                    fontWeight = if (englishSelected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("language_english_option")
                         )
                     }
                 }
             }
+        }
+
+        // Fixed Auto-Save Contact Naming Prefix Card
+        item {
+            var prefixInput by remember(contactPrefix) { mutableStateOf(contactPrefix) }
+            val previewName = AppPreferences.formatContactName(prefixInput, nextCustomerId)
+
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Badge,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("الاسم الثابت لحفظ الجهات تلقائياً", "Auto-Save Contact Name Prefix"),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "اختر صيغة جاهزة أو اكتب الاسم الذي يُسبق به الرقم التسلسلي عند حفظ كل جهة اتصال جديدة.",
+                                    "Pick a preset or type your custom fixed prefix placed before the sequence number."
+                                ),
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Preset quick options ("عميل", "عميل جديد", "Client", "New Client", "زبون")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AppPreferences.PRESET_CONTACT_PREFIXES.forEach { preset ->
+                            val isSelected = prefixInput.trim() == preset
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = {
+                                    val previousPrefix = contactPrefix.trim()
+                                    prefixInput = preset
+                                    val saved = viewModel.updateContactNamePrefix(preset)
+                                    Toast.makeText(
+                                        context,
+                                        trText(
+                                            appLanguage,
+                                            "تم اعتماد الاسم الثابت: $saved",
+                                            "Contact prefix updated: $saved"
+                                        ),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    if (saved != previousPrefix) {
+                                        pendingPrefixPolicyPrompt = saved
+                                    }
+                                },
+                                label = {
+                                    Text(
+                                        text = preset,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                modifier = Modifier.testTag("prefix_preset_${preset.replace(" ", "_")}")
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedTextField(
+                        value = prefixInput,
+                        onValueChange = { prefixInput = it },
+                        label = { Text(tr("الاسم الثابت المخصص", "Custom Prefix")) },
+                        placeholder = { Text(tr("مثال: عميل أو عميل جديد أو Client", "e.g., Client, New Lead, عميل")) },
+                        singleLine = true,
+                        trailingIcon = {
+                            if (prefixInput.isNotEmpty()) {
+                                IconButton(onClick = { prefixInput = "" }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = tr("مسح النص", "Clear text")
+                                    )
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("contact_prefix_input"),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = Color.Gray.copy(alpha = 0.4f)
+                        )
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = tr("معاينة الجهة القادمة:", "Next contact preview:"),
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                            Text(
+                                text = previewName,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.testTag("contact_prefix_preview")
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Button(
+                        onClick = {
+                            val previousPrefix = contactPrefix.trim()
+                            val saved = viewModel.updateContactNamePrefix(prefixInput)
+                            prefixInput = saved
+                            Toast.makeText(
+                                context,
+                                trText(
+                                    appLanguage,
+                                    "تم حفظ الاسم الثابت ($saved) بنجاح",
+                                    "Contact prefix saved ($saved)"
+                                ),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            if (saved != previousPrefix) {
+                                pendingPrefixPolicyPrompt = saved
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("save_contact_prefix_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Save,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = tr("حفظ الاسم الثابت", "Save Contact Prefix"),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+        }
+
+        // Existing Saved Contacts (Phonebook / WhatsApp) Naming Policy Card
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                modifier = Modifier.testTag("existing_contacts_naming_policy_card")
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ContactPhone,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr(
+                                    "الأرقام المحفوظة مسبقاً في الهاتف وواتساب",
+                                    "Already-Saved Phone & WhatsApp Contacts"
+                                ),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "تحديد ما إذا كان التطبيق يعيد تسمية الجهات المحفوظة بأسماء تخالف الصيغة المحددة أو يكتفي بالجهات الجديدة فقط.",
+                                    "Choose whether to rename already-saved contacts whose names differ from the app format or handle new unsaved contacts only."
+                                ),
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    val isNewOnly = existingContactsNamingMode == ExistingContactsNamingMode.NEW_ONLY
+                    val isRenameMismatched = existingContactsNamingMode == ExistingContactsNamingMode.RENAME_MISMATCHED
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isNewOnly) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                width = if (isNewOnly) 1.5.dp else 1.dp,
+                                color = if (isNewOnly) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    Color.Gray.copy(alpha = 0.25f)
+                                },
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                viewModel.setExistingContactsNamingMode(ExistingContactsNamingMode.NEW_ONLY)
+                            }
+                            .testTag("existing_naming_mode_new_only")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = isNewOnly,
+                                onClick = {
+                                    viewModel.setExistingContactsNamingMode(ExistingContactsNamingMode.NEW_ONLY)
+                                }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = tr(
+                                        "الاكتفاء بجهات الاتصال الجديدة غير المحفوظة مسبقاً",
+                                        "New unsaved contacts only"
+                                    ),
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    text = tr(
+                                        "الإبقاء على أسماء الأرقام المحفوظة مسبقاً كما هي دون أي تعديل.",
+                                        "Leave existing saved contact names in your phonebook and WhatsApp untouched."
+                                    ),
+                                    fontSize = 11.sp,
+                                    color = Color.Gray
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isRenameMismatched) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                width = if (isRenameMismatched) 1.5.dp else 1.dp,
+                                color = if (isRenameMismatched) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    Color.Gray.copy(alpha = 0.25f)
+                                },
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                viewModel.setExistingContactsNamingMode(ExistingContactsNamingMode.RENAME_MISMATCHED)
+                            }
+                            .testTag("existing_naming_mode_rename_mismatched")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = isRenameMismatched,
+                                onClick = {
+                                    viewModel.setExistingContactsNamingMode(ExistingContactsNamingMode.RENAME_MISMATCHED)
+                                }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = tr(
+                                        "إعادة تسمية المحفوظة المخالفة لصيغة التطبيق",
+                                        "Rename saved contacts differing from app format"
+                                    ),
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    text = tr(
+                                        "تحديث أسماء الأرقام المحفوظة مسبقاً التي تخالف الصيغة ($contactPrefix #) إلى صيغة التطبيق تلقائياً.",
+                                        "Automatically rename saved contacts whose names don't match '$contactPrefix #' to the app format."
+                                    ),
+                                    fontSize = 11.sp,
+                                    color = Color.Gray
+                                )
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = isRenameMismatched) {
+                        SavedContactsRenameScopeSection(
+                            contactPrefix = contactPrefix,
+                            selectedScope = savedContactsRenameScope,
+                            isRenamingMismatched = isRenamingMismatched,
+                            onSelectScope = { viewModel.setSavedContactsRenameScope(it) },
+                            onRenameNowClick = {
+                                viewModel.renameMismatchedSavedContactsNow { result ->
+                                    showBatchRenameResultToast(result)
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Cloud Contacts Sync & Internet Usage Permission (strictly opt-in, OFF by default)
+        item {
+            val cloudSyncEnabled by subscriptionViewModel.cloudSyncEnabled.collectAsStateWithLifecycle()
+            val isManualSyncing by subscriptionViewModel.isManualSyncingContacts.collectAsStateWithLifecycle()
+            var showSyncPermissionDialog by remember { mutableStateOf(false) }
+
+            if (showSyncPermissionDialog) {
+                AlertDialog(
+                    onDismissRequest = { showSyncPermissionDialog = false },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Default.CloudUpload,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    },
+                    title = {
+                        Text(
+                            text = tr("إذن مزامنة العملاء مع السحابة", "Cloud Contacts Sync Permission"),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp
+                        )
+                    },
+                    text = {
+                        Text(
+                            text = tr(
+                                "عند السماح، سيقوم التطبيق برفع جهات الاتصال المحفوظة إلى الخادم السحابي عند التفعيل وبشكل دوري مخفف (كل 15 دقيقة على الأكثر عند توفر الإنترنت)، مما قد يستهلك بعضاً من باقة البيانات. هل تسمح بذلك؟",
+                                "If allowed, saved contacts will be uploaded to the cloud server on demand and at most every 15 minutes while connected, which may use mobile data. Do you allow this?"
+                            ),
+                            fontSize = 13.sp,
+                            lineHeight = 20.sp
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                showSyncPermissionDialog = false
+                                subscriptionViewModel.syncContactsNowWithPermission(enableAutoSync = true) { ok ->
+                                    Toast.makeText(
+                                        context,
+                                        if (ok) {
+                                            trText(appLanguage, "تم تفعيل المزامنة ورفع جهات الاتصال بنجاح", "Sync enabled and contacts uploaded")
+                                        } else {
+                                            trText(appLanguage, "تم تفعيل الإذن؛ ستتم المزامنة عند توفر الاتصال", "Permission enabled; sync will run when connected")
+                                        },
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("confirm_enable_cloud_sync_button")
+                        ) {
+                            Text(tr("السماح والتفعيل", "Allow & Enable"), fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(
+                                onClick = {
+                                    showSyncPermissionDialog = false
+                                    subscriptionViewModel.syncContactsNowWithPermission(enableAutoSync = false) { ok ->
+                                        Toast.makeText(
+                                            context,
+                                            if (ok) {
+                                                trText(appLanguage, "تمت المزامنة هذه المرة فقط بنجاح", "Synced once successfully")
+                                            } else {
+                                                trText(appLanguage, "تعذرت المزامنة حالياً، تحقق من الاتصال", "Sync failed; check connection")
+                                            },
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("sync_once_only_button")
+                            ) {
+                                Text(tr("مرة واحدة فقط", "Once Only"))
+                            }
+                            TextButton(
+                                onClick = { showSyncPermissionDialog = false },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("cancel_cloud_sync_dialog_button")
+                            ) {
+                                Text(tr("إلغاء", "Cancel"))
+                            }
+                        }
+                    }
+                )
+            }
+
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("cloud_sync_settings_card")
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF0284C7).copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CloudUpload,
+                                contentDescription = tr("مزامنة السحابة", "Cloud Sync"),
+                                tint = Color(0xFF0284C7)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("المزامنة السحابية واستهلاك الإنترنت", "Cloud Sync & Data Usage"),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                            Text(
+                                text = if (cloudSyncEnabled) {
+                                    tr("مفعّلة بإذنك (مخففة لتوفير الإنترنت)", "Enabled with your permission (data-saving)")
+                                } else {
+                                    tr("متوقفة لتوفير باقة الإنترنت وحفظ البيانات محلياً", "Paused to save data and keep contacts local")
+                                },
+                                fontSize = 11.sp,
+                                color = if (cloudSyncEnabled) Color(0xFF10B981) else Color.Gray
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("السماح برفع جهات الاتصال للسحابة", "Allow Cloud Contacts Upload"),
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "لا يتم رفع أي قائمة عملاء تلقائياً إلا بعد موافقتك وتفعيل هذا الخيار.",
+                                    "No contact list is uploaded automatically unless you grant permission here."
+                                ),
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = cloudSyncEnabled,
+                            onCheckedChange = { wantEnable ->
+                                if (wantEnable) {
+                                    showSyncPermissionDialog = true
+                                } else {
+                                    subscriptionViewModel.setCloudSyncEnabled(false)
+                                    Toast.makeText(
+                                        context,
+                                        trText(appLanguage, "تم إيقاف المزامنة السحابية لتوفير الإنترنت", "Cloud sync paused to save mobile data"),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
+                            modifier = Modifier.testTag("switch_cloud_contacts_sync")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    OutlinedButton(
+                        onClick = {
+                            if (cloudSyncEnabled) {
+                                subscriptionViewModel.syncContactsNowWithPermission(enableAutoSync = false) { ok ->
+                                    Toast.makeText(
+                                        context,
+                                        if (ok) {
+                                            trText(appLanguage, "تمت مزامنة جهات الاتصال بنجاح", "Contacts synced successfully")
+                                        } else {
+                                            trText(appLanguage, "تعذرت المزامنة حالياً، تحقق من الاتصال", "Sync failed; check connection")
+                                        },
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            } else {
+                                showSyncPermissionDialog = true
+                            }
+                        },
+                        enabled = !isManualSyncing,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("manual_cloud_sync_button"),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        if (isManualSyncing) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(tr("جاري المزامنة...", "Syncing..."), fontWeight = FontWeight.Bold)
+                        } else {
+                            Icon(imageVector = Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(tr("مزامنة العملاء الآن", "Sync Contacts Now"), fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Custom Local Export Folder Location (zero-permission SAF OpenDocumentTree)
+        item {
+            val exportFolderUri by viewModel.exportFolderUri.collectAsStateWithLifecycle()
+            val exportFolderLabel by viewModel.exportFolderLabel.collectAsStateWithLifecycle()
+            val folderPickerLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocumentTree()
+            ) { uri ->
+                if (uri != null) {
+                    viewModel.setExportFolder(uri)
+                    Toast.makeText(
+                        context,
+                        trText(appLanguage, "تم حفظ مجلد التصدير بنجاح", "Export folder saved successfully"),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("export_folder_settings_card")
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF0F766E).copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = tr("مجلد التصدير", "Export Folder"),
+                                tint = Color(0xFF0F766E)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("مكان حفظ ملفات التصدير", "Export Folder Location"),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "اختر مجلداً محلياً لحفظ ملفات Excel وCSV وvCard مباشرةً",
+                                    "Choose a local folder for direct Excel, CSV, and vCard exports"
+                                ),
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (!exportFolderUri.isNullOrBlank() && !exportFolderLabel.isNullOrBlank()) {
+                                tr("المسار المحدد: $exportFolderLabel", "Selected folder: $exportFolderLabel")
+                            } else {
+                                tr(
+                                    "المسار الحالي: الافتراضي (سيُطلب اختيار المكان عند كل تصدير)",
+                                    "Current path: Default (ask where to save on each export)"
+                                )
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                .testTag("export_folder_current_path")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                try {
+                                    folderPickerLauncher.launch(null)
+                                } catch (_: Exception) {
+                                    Toast.makeText(
+                                        context,
+                                        trText(appLanguage, "تعذر فتح منتقي المجلدات على هذا الجهاز", "Unable to open folder picker on this device"),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0F766E)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("choose_export_folder_button")
+                        ) {
+                            Icon(imageVector = Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (exportFolderUri.isNullOrBlank()) {
+                                    tr("اختيار مجلد محلي", "Choose Folder")
+                                } else {
+                                    tr("تغيير المجلد", "Change Folder")
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        if (!exportFolderUri.isNullOrBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    viewModel.clearExportFolder()
+                                    Toast.makeText(
+                                        context,
+                                        trText(appLanguage, "تمت إعادة التعيين إلى المسار الافتراضي", "Reset to default export location"),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("reset_export_folder_button")
+                            ) {
+                                Text(tr("الافتراضي", "Reset"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Push Name, Group Spam Filter, and Custom Group Isolation
+        item {
+            PushNameAndGroupSettingsCard(viewModel = viewModel)
+        }
+
+        // Blocklist & Exclusions
+        item {
+            BlocklistSettingsCard(viewModel = viewModel)
+        }
+
+        // One-Tap Purge & Rollback
+        item {
+            PurgeContactsSettingsCard(viewModel = viewModel)
         }
 
         // Gmail Synchronization Settings
@@ -1932,7 +3952,7 @@ fun SettingsScreen(
                         }
                         Spacer(modifier = Modifier.width(12.dp))
                         Text(
-                            text = "مزامنة حساب Google / Gmail",
+                            text = tr("مزامنة حساب Google / Gmail", "Google / Gmail Account Sync"),
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp
                         )
@@ -1941,12 +3961,12 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(16.dp))
 
                     Text(
-                        text = "عنوان حساب Gmail للعملاء:",
+                        text = tr("عنوان حساب Gmail للعملاء:", "Target Gmail Account:"),
                         fontSize = 12.sp,
                         color = Color.Gray
                     )
                     Spacer(modifier = Modifier.height(6.dp))
-                    
+
                     OutlinedTextField(
                         value = textEmail,
                         onValueChange = {
@@ -1974,8 +3994,19 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(text = "المزامنة والتصدير التلقائي", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                            Text(text = "حفظ أي عميل جديد مجهول في جهات اتصال Gmail تلقائياً بمجرد رصده.", fontSize = 10.sp, color = Color.Gray)
+                            Text(
+                                text = tr("المزامنة والتصدير التلقائي", "Auto Google Contacts Sync"),
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "حفظ أي عميل جديد مجهول في جهات اتصال Gmail تلقائياً بمجرد رصده.",
+                                    "Automatically save new contacts to your linked Gmail account."
+                                ),
+                                fontSize = 10.sp,
+                                color = Color.Gray
+                            )
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Switch(
@@ -1993,8 +4024,19 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(text = "التصدير التلقائي لقاعدة البيانات", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                            Text(text = "نسخ احتياطي تلقائي للتقreports وملف CSV عند إضافة عملاء جدد.", fontSize = 10.sp, color = Color.Gray)
+                            Text(
+                                text = tr("التصدير التلقائي لقاعدة البيانات", "Auto CRM CSV Backup"),
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "نسخ احتياطي تلقائي للتقارير وملف CSV عند إضافة عملاء جدد.",
+                                    "Automatically prepare CSV backups when new contacts are saved."
+                                ),
+                                fontSize = 10.sp,
+                                color = Color.Gray
+                            )
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Switch(
@@ -2007,7 +4049,12 @@ fun SettingsScreen(
                     Divider(color = Color.Gray.copy(alpha = 0.2f))
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    Text(text = "العمليات اليدوية الفورية:", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        text = tr("العمليات اليدوية الفورية:", "Manual Sync Actions:"),
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                     Spacer(modifier = Modifier.height(10.dp))
 
                     Row(
@@ -2018,7 +4065,15 @@ fun SettingsScreen(
                         Button(
                             onClick = {
                                 viewModel.importFromGoogleContacts { count ->
-                                    Toast.makeText(context, "تم استيراد $count عميل جديد من حساب Google بنجاح!", Toast.LENGTH_LONG).show()
+                                    Toast.makeText(
+                                        context,
+                                        trText(
+                                            appLanguage,
+                                            "تم استيراد $count عميل جديد من حساب Google بنجاح!",
+                                            "Imported $count new contacts from Google!"
+                                        ),
+                                        Toast.LENGTH_LONG
+                                    ).show()
                                 }
                             },
                             colors = ButtonDefaults.buttonColors(
@@ -2031,20 +4086,40 @@ fun SettingsScreen(
                         ) {
                             Icon(imageVector = Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(text = "استيراد من Gmail", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(text = tr("استيراد من Gmail", "Import from Gmail"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
 
                         // Export Button
                         Button(
                             onClick = {
                                 if (textEmail.isBlank()) {
-                                    Toast.makeText(context, "يرجى كتابة بريد Gmail أولاً لربط المزامنة!", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(
+                                        context,
+                                        trText(
+                                            appLanguage,
+                                            "يرجى كتابة بريد Gmail أولاً لربط المزامنة!",
+                                            "Please enter a Gmail address first!"
+                                        ),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 } else {
                                     viewModel.exportToGoogleContacts { count ->
                                         if (count == -1) {
-                                            Toast.makeText(context, "البريد الإلكتروني غير صالح!", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(
+                                                context,
+                                                trText(appLanguage, "البريد الإلكتروني غير صالح!", "Invalid email address!"),
+                                                Toast.LENGTH_SHORT
+                                            ).show()
                                         } else {
-                                            Toast.makeText(context, "تم تصدير ومزامنة $count عميل بنجاح إلى حساب $textEmail!", Toast.LENGTH_LONG).show()
+                                            Toast.makeText(
+                                                context,
+                                                trText(
+                                                    appLanguage,
+                                                    "تم تصدير ومزامنة $count عميل بنجاح إلى حساب $textEmail!",
+                                                    "Synced $count contacts to $textEmail!"
+                                                ),
+                                                Toast.LENGTH_LONG
+                                            ).show()
                                         }
                                     }
                                 }
@@ -2059,7 +4134,7 @@ fun SettingsScreen(
                         ) {
                             Icon(imageVector = Icons.Default.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(text = "تصدير للجمايل", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(text = tr("تصدير للجمايل", "Sync to Gmail"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -2068,64 +4143,7 @@ fun SettingsScreen(
 
         // Developer Info card
         item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(imageVector = Icons.Default.Code, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column {
-                            Text(text = "مطور النظام", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                            Text(text = stringResource(id = R.string.setting_developer_desc), fontSize = 11.sp, color = Color.Gray)
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Divider()
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Text(
-                        text = "يتيح تطبيق AutoSave CRM للمؤسسات والشركات بناء أكبر وأدق داتا دافئة ومستهدفة للعملاء بمجرد رنين الاتصال عبر الهاتف أو دردشات الواتساب.",
-                        fontSize = 11.sp,
-                        color = Color.Gray,
-                        lineHeight = 16.sp
-                    )
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Button(
-                        onClick = {
-                            val uri = Uri.parse("mailto:gamalalmaqtary6838@gmail.com")
-                            val intent = Intent(Intent.ACTION_SENDTO, uri).apply {
-                                putExtra(Intent.EXTRA_SUBJECT, "تطبيق AutoSave Contacts CRM")
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            try {
-                                context.startActivity(intent)
-                            } catch (e: Exception) {
-                                e.printStackTrace()
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f), contentColor = MaterialTheme.colorScheme.primary),
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Icon(imageVector = Icons.Default.Email, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(text = stringResource(id = R.string.setting_contact_dev), fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
+            DeveloperContactCard()
         }
 
         // Versioning and info details
@@ -2135,28 +4153,456 @@ fun SettingsScreen(
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(text = "التفاصيل القانونية وحالة الإصدار", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Text(text = tr("التفاصيل القانونية وحالة الإصدار", "Version & Privacy Details"), fontWeight = FontWeight.Bold, fontSize = 14.sp)
                     Spacer(modifier = Modifier.height(12.dp))
-                    
+
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(text = "إصدار التطبيق:", fontSize = 12.sp, color = Color.Gray)
-                        Text(text = "1.0.0 (بناء احترافي مسجل)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(text = "ترخيص الاستخدام:", fontSize = 12.sp, color = Color.Gray)
-                        Text(text = "مفتوح المصدر (GPL)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(text = "سياسة الخصوصية:", fontSize = 12.sp, color = Color.Gray)
+                        Text(text = tr("العلامة المطورة:", "Brand:"), fontSize = 12.sp, color = Color.Gray)
                         Text(
-                            text = "الخصوصية محلية 100% (أوفلاين)",
+                            text = tr("جمال للحلول التقنية | Gamal Tech Solutions", "Gamal Tech Solutions"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(text = tr("إصدار التطبيق:", "App Version:"), fontSize = 12.sp, color = Color.Gray)
+                        Text(
+                            text = tr("${BuildConfig.VERSION_NAME} (بناء مسجل)", "${BuildConfig.VERSION_NAME} (Production Build)"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(text = tr("ترخيص الاستخدام:", "License:"), fontSize = 12.sp, color = Color.Gray)
+                        Text(text = tr("مفتوح المصدر (GPL)", "Open Source (GPL)"), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(text = tr("سياسة الخصوصية:", "Privacy Policy:"), fontSize = 12.sp, color = Color.Gray)
+                        Text(
+                            text = tr("الخصوصية محلية 100% (أوفلاين)", "100% Local Privacy (Offline)"),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SavedContactsRenameScopeSection(
+    contactPrefix: String,
+    selectedScope: SavedContactsRenameScope,
+    isRenamingMismatched: Boolean,
+    onSelectScope: (SavedContactsRenameScope) -> Unit,
+    onRenameNowClick: () -> Unit
+) {
+    val isAllSaved = selectedScope == SavedContactsRenameScope.ALL_SAVED
+    val isIncomingOnly = selectedScope == SavedContactsRenameScope.INCOMING_ONLY
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Spacer(modifier = Modifier.height(12.dp))
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Text(
+            text = tr("نطاق تغيير الأسماء المحفوظة:", "Saved Contacts Rename Scope:"),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = if (isAllSaved) {
+                MaterialTheme.colorScheme.secondary.copy(alpha = 0.08f)
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .border(
+                    width = if (isAllSaved) 1.5.dp else 1.dp,
+                    color = if (isAllSaved) {
+                        MaterialTheme.colorScheme.secondary
+                    } else {
+                        Color.Gray.copy(alpha = 0.25f)
+                    },
+                    shape = RoundedCornerShape(12.dp)
+                )
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { onSelectScope(SavedContactsRenameScope.ALL_SAVED) }
+                .testTag("rename_scope_all_saved")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(
+                    selected = isAllSaved,
+                    onClick = { onSelectScope(SavedContactsRenameScope.ALL_SAVED) }
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = tr("تغيير الأسماء المحفوظة", "Rename all saved contacts"),
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        text = tr(
+                            "إعادة تسمية جميع الأرقام المحفوظة المخالفة للصيغة ($contactPrefix #) بالإضافة إلى أي تواصل جديد.",
+                            "Rename all existing saved contacts differing from ($contactPrefix #) plus any new messages or calls."
+                        ),
+                        fontSize = 11.sp,
+                        color = Color.Gray
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = if (isIncomingOnly) {
+                MaterialTheme.colorScheme.secondary.copy(alpha = 0.08f)
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .border(
+                    width = if (isIncomingOnly) 1.5.dp else 1.dp,
+                    color = if (isIncomingOnly) {
+                        MaterialTheme.colorScheme.secondary
+                    } else {
+                        Color.Gray.copy(alpha = 0.25f)
+                    },
+                    shape = RoundedCornerShape(12.dp)
+                )
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { onSelectScope(SavedContactsRenameScope.INCOMING_ONLY) }
+                .testTag("rename_scope_incoming_only")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(
+                    selected = isIncomingOnly,
+                    onClick = { onSelectScope(SavedContactsRenameScope.INCOMING_ONLY) }
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = tr("فقط التي تراسلني من جديد", "Only contacts who message me again"),
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        text = tr(
+                            "الإبقاء على دليل الهاتف كما هو دون مسح جماعي، وتغيير اسم الجهة المحفوظة فقط عندما تراسلك أو تتصل بك من جديد.",
+                            "Keep the phonebook untouched without bulk changes; rename a saved contact only when they message or call again."
+                        ),
+                        fontSize = 11.sp,
+                        color = Color.Gray
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (isAllSaved) {
+            Button(
+                onClick = onRenameNowClick,
+                enabled = !isRenamingMismatched,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("rename_mismatched_contacts_now_button")
+            ) {
+                if (isRenamingMismatched) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isRenamingMismatched) {
+                        tr("جارٍ الفحص وإعادة التسمية...", "Scanning & Renaming...")
+                    } else {
+                        tr("فحص وإعادة تسمية الجهات المخالفة الآن", "Scan & Rename Mismatched Contacts Now")
+                    },
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
+            }
+        } else {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("rename_scope_incoming_only_badge")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MarkChatRead,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = tr(
+                            "مفعّل: لن يتم تعديل بقية الأرقام المحفوظة دفعة واحدة، وإنما تُحدَّث تسمية الجهة المخالفة عند مراسلتها أو اتصالها بك من جديد فقط.",
+                            "Active: existing contacts will not be bulk-renamed; only contacts messaging or calling again will be renamed if mismatched."
+                        ),
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PrefixChangedNamingPolicyDialog(
+    newPrefix: String,
+    onRenameAllSaved: () -> Unit,
+    onRenameIncomingOnly: () -> Unit,
+    onKeepNewOnly: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("prefix_changed_policy_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Badge,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = tr("تم تغيير الصيغة الثابتة للحفظ", "Fixed Naming Format Updated"),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp
+                        )
+                        Text(
+                            text = tr("الصيغة الجديدة: $newPrefix #", "New format: $newPrefix #"),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Text(
+                    text = tr(
+                        "اختر كيف تريد التعامل مع الأسماء المحفوظة مسبقاً عند تطبيق الصيغة الجديدة:",
+                        "Choose how existing saved contacts should be handled with the new format:"
+                    ),
+                    fontSize = 12.sp,
+                    color = Color.Gray
+                )
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .border(
+                            width = 1.2.dp,
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onRenameAllSaved)
+                        .testTag("prefix_dialog_rename_all_saved")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Sync,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("تغيير الأسماء المحفوظة", "Rename all saved contacts"),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "فحص وتحديث جميع الأرقام المحفوظة المخالفة للصيغة ($newPrefix #) الآن وتعديل أي تواصل جديد.",
+                                    "Scan and rename all saved contacts differing from ($newPrefix #) now, plus any new interactions."
+                                ),
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.08f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .border(
+                            width = 1.2.dp,
+                            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onRenameIncomingOnly)
+                        .testTag("prefix_dialog_rename_incoming_only")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MarkChatRead,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("فقط التي تراسلني من جديد", "Only contacts who message me again"),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "عدم تغيير بقية الأرقام المحفوظة الآن، وإعادة تسمية الجهة المخالفة فقط عندما تراسلك أو تتصل بك من جديد.",
+                                    "Keep existing contacts untouched now; rename a saved mismatched contact only when they message or call again."
+                                ),
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .border(
+                            width = 1.dp,
+                            color = Color.Gray.copy(alpha = 0.3f),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onKeepNewOnly)
+                        .testTag("prefix_dialog_new_only")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PersonAdd,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = tr("الجهات الجديدة غير المحفوظة فقط", "New unsaved contacts only"),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = tr(
+                                    "الإبقاء على أسماء الأرقام المحفوظة مسبقاً كما هي، وبدء الترقيم من جديد ($newPrefix 1).",
+                                    "Leave existing saved contact names untouched and restart numbering from ($newPrefix 1)."
+                                ),
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .align(Alignment.End)
+                        .heightIn(min = 48.dp)
+                        .testTag("prefix_dialog_dismiss_button")
+                ) {
+                    Text(tr("إغلاق دون تغيير السياسة", "Keep current policy"))
                 }
             }
         }

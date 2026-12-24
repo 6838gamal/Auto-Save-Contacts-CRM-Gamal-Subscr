@@ -1,21 +1,34 @@
-package gamalprojects.autosavecontactscrm.akramalahmadi.presentation
+package gamalsolutions.gamalprojects.autosavecontactscrm.presentation
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import gamalprojects.autosavecontactscrm.akramalahmadi.database.AppDatabase
-import gamalprojects.autosavecontactscrm.akramalahmadi.database.Contact
-import gamalprojects.autosavecontactscrm.akramalahmadi.database.LogEntry
-import gamalprojects.autosavecontactscrm.akramalahmadi.database.SettingEntity
-import gamalprojects.autosavecontactscrm.akramalahmadi.export.ExportManager
-import gamalprojects.autosavecontactscrm.akramalahmadi.managers.PermissionManager
-import gamalprojects.autosavecontactscrm.akramalahmadi.managers.WhatsAppMonitoringConfig
-import gamalprojects.autosavecontactscrm.akramalahmadi.repositories.ContactsRepository
-import gamalprojects.autosavecontactscrm.akramalahmadi.services.AutoSaveForegroundService
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.AppDatabase
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.Contact
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.LogEntry
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.SettingEntity
+import gamalsolutions.gamalprojects.autosavecontactscrm.export.ExportFormat
+import gamalsolutions.gamalprojects.autosavecontactscrm.export.ExportManager
+import gamalsolutions.gamalprojects.autosavecontactscrm.export.ShareChannel
+import gamalsolutions.gamalprojects.autosavecontactscrm.export.ShareOutcome
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.AppPreferences
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ContactsManager
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ExistingContactsNamingMode
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.PermissionManager
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.SavedContactsRenameScope
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.WhatsAppMonitoringConfig
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ContactsRepository
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.DeleteSelectedContactsResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.PurgeContactsResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.RenameMismatchedResult
+import gamalsolutions.gamalprojects.autosavecontactscrm.services.AutoSaveForegroundService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 class CrmViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -36,14 +49,28 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
     private val _contactFilterSource = MutableStateFlow("الكل")
     val contactFilterSource: StateFlow<String> = _contactFilterSource.asStateFlow()
 
+    private val _contactDateFilter = MutableStateFlow(ContactDateFilter.ALL)
+    val contactDateFilter: StateFlow<ContactDateFilter> = _contactDateFilter.asStateFlow()
+
+    // Full unfiltered contacts list (used by Export options)
+    val allContacts: StateFlow<List<Contact>> = repo.allContacts
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     // CRM Contacts Flow
-    val contacts: StateFlow<List<Contact>> = combine(repo.allContacts, _searchQuery, _contactFilterSource) { list, query, sourceFilter ->
+    val contacts: StateFlow<List<Contact>> = combine(
+        repo.allContacts,
+        _searchQuery,
+        _contactFilterSource,
+        _contactDateFilter
+    ) { list, query, sourceFilter, dateFilter ->
         list.filter { contact ->
             val matchesQuery = query.isBlank() ||
                 contact.name.contains(query, ignoreCase = true) ||
                 contact.phone.contains(query) ||
                 contact.originalPhone.contains(query)
-            matchesQuery && matchesContactFilter(contact, sourceFilter)
+            matchesQuery &&
+                matchesContactFilter(contact, sourceFilter) &&
+                matchesDateFilter(contact, dateFilter)
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -93,8 +120,39 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
     val whatsAppBusinessAccessEnabled: StateFlow<Boolean> = _whatsAppBusinessAccessEnabled.asStateFlow()
 
     // Theme state (Dark/Light Mode)
-    private val _isDarkMode = MutableStateFlow(true)
+    private val _isDarkMode = MutableStateFlow(AppPreferences.isDarkMode(application))
     val isDarkMode: StateFlow<Boolean> = _isDarkMode.asStateFlow()
+
+    // Language state (Defaults to device language until user explicitly overrides)
+    private val _isFollowingDeviceLanguage = MutableStateFlow(!AppPreferences.hasLanguagePreference(application))
+    val isFollowingDeviceLanguage: StateFlow<Boolean> = _isFollowingDeviceLanguage.asStateFlow()
+
+    private val _appLanguage = MutableStateFlow(AppLanguage.fromCode(AppPreferences.getLanguageCode(application)))
+    val appLanguage: StateFlow<AppLanguage> = _appLanguage.asStateFlow()
+
+    // Customizable fixed contact name prefix ("عميل", "عميل جديد", "Client", etc.)
+    private val _contactNamePrefix = MutableStateFlow(AppPreferences.getContactNamePrefix(application))
+    val contactNamePrefix: StateFlow<String> = _contactNamePrefix.asStateFlow()
+
+    private val _nextCustomerId = MutableStateFlow(1)
+    val nextCustomerId: StateFlow<Int> = _nextCustomerId.asStateFlow()
+
+    // Policy for phonebook/WhatsApp numbers already saved with names not matching app format
+    private val _existingContactsNamingMode = MutableStateFlow(AppPreferences.getExistingContactsNamingMode(application))
+    val existingContactsNamingMode: StateFlow<ExistingContactsNamingMode> = _existingContactsNamingMode.asStateFlow()
+
+    private val _savedContactsRenameScope = MutableStateFlow(AppPreferences.getSavedContactsRenameScope(application))
+    val savedContactsRenameScope: StateFlow<SavedContactsRenameScope> = _savedContactsRenameScope.asStateFlow()
+
+    private val _isRenamingMismatchedContacts = MutableStateFlow(false)
+
+    // User-selected local export folder (zero-permission SAF tree URI)
+    private val _exportFolderUri = MutableStateFlow(AppPreferences.getExportFolderUri(application))
+    val exportFolderUri: StateFlow<String?> = _exportFolderUri.asStateFlow()
+
+    private val _exportFolderLabel = MutableStateFlow(AppPreferences.getExportFolderLabel(application))
+    val exportFolderLabel: StateFlow<String?> = _exportFolderLabel.asStateFlow()
+    val isRenamingMismatchedContacts: StateFlow<Boolean> = _isRenamingMismatchedContacts.asStateFlow()
 
     // Gmail Sync States
     private val _gmailAccount = MutableStateFlow("")
@@ -106,13 +164,79 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
     private val _autoExportCrm = MutableStateFlow(false)
     val autoExportCrm: StateFlow<Boolean> = _autoExportCrm.asStateFlow()
 
+    // Push Name, Group Isolation, Group Spam Filter, Blocklist & Purge States
+    private val _includePushName = MutableStateFlow(AppPreferences.isIncludePushNameEnabled(application))
+    val includePushName: StateFlow<Boolean> = _includePushName.asStateFlow()
+
+    private val _skipGroupNotifications = MutableStateFlow(AppPreferences.isSkipGroupNotificationsEnabled(application))
+    val skipGroupNotifications: StateFlow<Boolean> = _skipGroupNotifications.asStateFlow()
+
+    private val _customGroupEnabled = MutableStateFlow(AppPreferences.isCustomGroupEnabled(application))
+    val customGroupEnabled: StateFlow<Boolean> = _customGroupEnabled.asStateFlow()
+
+    private val _customGroupName = MutableStateFlow(AppPreferences.getCustomGroupName(application))
+    val customGroupName: StateFlow<String> = _customGroupName.asStateFlow()
+
+    private val _blocklist = MutableStateFlow(AppPreferences.getBlocklistEntries(application))
+    val blocklist: StateFlow<List<String>> = _blocklist.asStateFlow()
+
+    private val _isPurgingContacts = MutableStateFlow(false)
+    val isPurgingContacts: StateFlow<Boolean> = _isPurgingContacts.asStateFlow()
+
+    // Multi-selection mode for selective Export / Delete
+    private val _isSelectionMode = MutableStateFlow(false)
+    val isSelectionMode: StateFlow<Boolean> = _isSelectionMode.asStateFlow()
+
+    private val _selectedContactIds = MutableStateFlow<Set<Int>>(emptySet())
+    val selectedContactIds: StateFlow<Set<Int>> = _selectedContactIds.asStateFlow()
+
+    private val _isDeletingSelected = MutableStateFlow(false)
+    val isDeletingSelected: StateFlow<Boolean> = _isDeletingSelected.asStateFlow()
+
     init {
         checkAllPermissionStates()
-        // Check stored theme preference
+        // Sync persisted Room settings cleanly with AppPreferences
         viewModelScope.launch {
             val setting = db.settingDao().getSetting("app_theme")
-            if (setting != null) {
-                _isDarkMode.value = (setting.value == "dark")
+            if (setting != null && !AppPreferences.hasThemePreference(application)) {
+                val dark = (setting.value == "dark")
+                _isDarkMode.value = dark
+                AppPreferences.setDarkMode(application, dark)
+            }
+
+            val langSetting = db.settingDao().getSetting("app_language")
+            if (langSetting != null && langSetting.value != "system" && !AppPreferences.hasLanguagePreference(application)) {
+                val lang = AppLanguage.fromCode(langSetting.value)
+                _isFollowingDeviceLanguage.value = false
+                _appLanguage.value = lang
+                AppPreferences.setLanguageCode(application, lang.code)
+            } else {
+                syncDeviceLanguageIfFollowing()
+            }
+
+            val prefixSetting = db.settingDao().getSetting("contact_name_prefix")
+            if (prefixSetting != null && !AppPreferences.hasContactPrefixPreference(application)) {
+                val cleaned = AppPreferences.setContactNamePrefix(application, prefixSetting.value)
+                _contactNamePrefix.value = cleaned
+            } else if (!AppPreferences.hasContactPrefixPreference(application)) {
+                _contactNamePrefix.value = AppPreferences.getContactNamePrefix(application)
+            }
+
+            val nextIdSetting = db.settingDao().getSetting("next_customer_id")
+            _nextCustomerId.value = nextIdSetting?.value?.toIntOrNull() ?: 1
+
+            val existingModeSetting = db.settingDao().getSetting("existing_contacts_naming_mode")
+            if (existingModeSetting != null && !AppPreferences.hasExistingContactsNamingModePreference(application)) {
+                val parsedMode = ExistingContactsNamingMode.fromKey(existingModeSetting.value)
+                AppPreferences.setExistingContactsNamingMode(application, parsedMode)
+                _existingContactsNamingMode.value = parsedMode
+            }
+
+            val renameScopeSetting = db.settingDao().getSetting("saved_contacts_rename_scope")
+            if (renameScopeSetting != null && !AppPreferences.hasSavedContactsRenameScopePreference(application)) {
+                val parsedScope = SavedContactsRenameScope.fromKey(renameScopeSetting.value)
+                AppPreferences.setSavedContactsRenameScope(application, parsedScope)
+                _savedContactsRenameScope.value = parsedScope
             }
 
             val emailSetting = db.settingDao().getSetting("gmail_account")
@@ -148,10 +272,15 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
         _contactFilterSource.value = source
     }
 
+    fun setContactDateFilter(filter: ContactDateFilter) {
+        _contactDateFilter.value = filter
+    }
+
     /**
      * Checks all required permissions and per-app WhatsApp / WhatsApp Business monitoring toggles on demand.
      */
     fun checkAllPermissionStates() {
+        syncDeviceLanguageIfFollowing()
         val context = getApplication<Application>()
         val allPerms = PermissionManager.hasAllRuntimePermissions(context)
         val hasNotifPerm = PermissionManager.hasNotificationPermission(context)
@@ -245,10 +374,122 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleTheme() {
+        setDarkMode(!_isDarkMode.value)
+    }
+
+    fun setDarkMode(isDark: Boolean) {
+        _isDarkMode.value = isDark
+        AppPreferences.setDarkMode(getApplication(), isDark)
         viewModelScope.launch {
-            val nextVal = !_isDarkMode.value
-            _isDarkMode.value = nextVal
-            db.settingDao().insertSetting(SettingEntity("app_theme", if (nextVal) "dark" else "light"))
+            db.settingDao().insertSetting(SettingEntity("app_theme", if (isDark) "dark" else "light"))
+        }
+    }
+
+    fun toggleLanguage() {
+        val next = if (_appLanguage.value == AppLanguage.ARABIC) AppLanguage.ENGLISH else AppLanguage.ARABIC
+        setLanguage(next)
+    }
+
+    fun setLanguage(language: AppLanguage) {
+        _isFollowingDeviceLanguage.value = false
+        _appLanguage.value = language
+        AppPreferences.setLanguageCode(getApplication(), language.code)
+        if (!AppPreferences.hasContactPrefixPreference(getApplication())) {
+            _contactNamePrefix.value = AppPreferences.getContactNamePrefix(getApplication())
+        }
+        viewModelScope.launch {
+            db.settingDao().insertSetting(SettingEntity("app_language", language.code))
+        }
+    }
+
+    fun useDeviceLanguage() {
+        val resolvedCode = AppPreferences.clearLanguagePreference(getApplication())
+        _isFollowingDeviceLanguage.value = true
+        _appLanguage.value = AppLanguage.fromCode(resolvedCode)
+        if (!AppPreferences.hasContactPrefixPreference(getApplication())) {
+            _contactNamePrefix.value = AppPreferences.getContactNamePrefix(getApplication())
+        }
+        viewModelScope.launch {
+            db.settingDao().insertSetting(SettingEntity("app_language", "system"))
+        }
+    }
+
+    fun syncDeviceLanguageIfFollowing() {
+        if (!AppPreferences.hasLanguagePreference(getApplication())) {
+            _isFollowingDeviceLanguage.value = true
+            _appLanguage.value = AppLanguage.fromCode(AppPreferences.getLanguageCode(getApplication()))
+            if (!AppPreferences.hasContactPrefixPreference(getApplication())) {
+                _contactNamePrefix.value = AppPreferences.getContactNamePrefix(getApplication())
+            }
+        }
+    }
+
+    fun updateContactNamePrefix(rawPrefix: String): String {
+        val cleaned = AppPreferences.setContactNamePrefix(getApplication(), rawPrefix)
+        _contactNamePrefix.value = cleaned
+        viewModelScope.launch {
+            db.settingDao().insertSetting(SettingEntity("contact_name_prefix", cleaned))
+        }
+        return cleaned
+    }
+
+    fun setExistingContactsNamingMode(mode: ExistingContactsNamingMode) {
+        val saved = AppPreferences.setExistingContactsNamingMode(getApplication(), mode)
+        _existingContactsNamingMode.value = saved
+        viewModelScope.launch {
+            db.settingDao().insertSetting(SettingEntity("existing_contacts_naming_mode", saved.key))
+        }
+    }
+
+    fun setSavedContactsRenameScope(scope: SavedContactsRenameScope) {
+        val saved = AppPreferences.setSavedContactsRenameScope(getApplication(), scope)
+        _savedContactsRenameScope.value = saved
+        viewModelScope.launch {
+            db.settingDao().insertSetting(SettingEntity("saved_contacts_rename_scope", saved.key))
+        }
+    }
+
+    fun resetCustomerIdCounter() {
+        _nextCustomerId.value = 1
+        viewModelScope.launch {
+            ContactsRepository.saveMutex.withLock {
+                db.settingDao().insertSetting(SettingEntity("next_customer_id", "1"))
+            }
+        }
+    }
+
+    fun applyPrefixNamingChoice(
+        mode: ExistingContactsNamingMode,
+        scope: SavedContactsRenameScope,
+        runBatchNow: Boolean,
+        resetCounter: Boolean = false,
+        onBatchResult: ((RenameMismatchedResult) -> Unit)? = null
+    ) {
+        setExistingContactsNamingMode(mode)
+        setSavedContactsRenameScope(scope)
+        if (resetCounter && mode == ExistingContactsNamingMode.NEW_ONLY) {
+            resetCustomerIdCounter()
+        } else if (runBatchNow && mode == ExistingContactsNamingMode.RENAME_MISMATCHED && scope == SavedContactsRenameScope.ALL_SAVED) {
+            renameMismatchedSavedContactsNow { res ->
+                onBatchResult?.invoke(res)
+            }
+        }
+    }
+
+    fun renameMismatchedSavedContactsNow(onResult: (RenameMismatchedResult) -> Unit) {
+        if (_isRenamingMismatchedContacts.value) return
+        viewModelScope.launch {
+            _isRenamingMismatchedContacts.value = true
+            try {
+                val result = repo.renameMismatchedSavedContacts(getApplication())
+                val updatedNextId = db.settingDao().getSetting("next_customer_id")?.value?.toIntOrNull()
+                if (updatedNextId != null) {
+                    _nextCustomerId.value = updatedNextId
+                }
+                onResult(result)
+            } finally {
+                _isRenamingMismatchedContacts.value = false
+            }
         }
     }
 
@@ -259,10 +500,146 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun deleteContact(contact: Contact) {
+    fun deleteContact(
+        contact: Contact,
+        deleteFromPhonebook: Boolean = false,
+        alsoBlockNumber: Boolean = false
+    ) {
         viewModelScope.launch {
-            repo.deleteContact(getApplication(), contact)
+            if (alsoBlockNumber) {
+                val added = AppPreferences.addBlocklistEntry(getApplication(), contact.originalPhone)
+                if (added) {
+                    _blocklist.value = AppPreferences.getBlocklistEntries(getApplication())
+                }
+            }
+            repo.deleteContact(getApplication(), contact, deleteFromPhonebook = deleteFromPhonebook)
         }
+    }
+
+    fun purgeAllSavedContacts(
+        deleteFromPhonebook: Boolean = true,
+        clearLogsAndEvents: Boolean = false,
+        resetCounter: Boolean = false,
+        onResult: (PurgeContactsResult) -> Unit
+    ) {
+        if (_isPurgingContacts.value) return
+        viewModelScope.launch {
+            _isPurgingContacts.value = true
+            try {
+                val result = repo.purgeAllSavedContacts(
+                    context = getApplication(),
+                    deleteFromPhonebook = deleteFromPhonebook,
+                    clearLogsAndEvents = clearLogsAndEvents,
+                    resetCounter = resetCounter
+                )
+                if (resetCounter) {
+                    _nextCustomerId.value = 1
+                }
+                exitSelectionMode()
+                onResult(result)
+            } finally {
+                _isPurgingContacts.value = false
+            }
+        }
+    }
+
+    fun enterSelectionMode(initialContactId: Int? = null) {
+        _isSelectionMode.value = true
+        if (initialContactId != null) {
+            _selectedContactIds.value = setOf(initialContactId)
+        }
+    }
+
+    fun exitSelectionMode() {
+        _isSelectionMode.value = false
+        _selectedContactIds.value = emptySet()
+    }
+
+    fun toggleContactSelection(contactId: Int) {
+        val current = _selectedContactIds.value
+        val updated = if (contactId in current) current - contactId else current + contactId
+        _selectedContactIds.value = updated
+        if (!_isSelectionMode.value && updated.isNotEmpty()) {
+            _isSelectionMode.value = true
+        }
+    }
+
+    fun selectAllVisibleContacts(visibleContacts: List<Contact>) {
+        _isSelectionMode.value = true
+        _selectedContactIds.value = visibleContacts.map { it.id }.toSet()
+    }
+
+    fun clearContactSelection() {
+        _selectedContactIds.value = emptySet()
+    }
+
+    fun deleteSelectedContacts(
+        targets: List<Contact>,
+        deleteFromPhonebook: Boolean = true,
+        alsoBlockNumbers: Boolean = false,
+        onResult: (DeleteSelectedContactsResult) -> Unit
+    ) {
+        if (_isDeletingSelected.value || targets.isEmpty()) return
+        viewModelScope.launch {
+            _isDeletingSelected.value = true
+            try {
+                if (alsoBlockNumbers) {
+                    var changed = false
+                    for (contact in targets) {
+                        if (AppPreferences.addBlocklistEntry(getApplication(), contact.originalPhone)) {
+                            changed = true
+                        }
+                    }
+                    if (changed) {
+                        _blocklist.value = AppPreferences.getBlocklistEntries(getApplication())
+                    }
+                }
+                val result = repo.deleteSelectedContacts(
+                    context = getApplication(),
+                    targets = targets,
+                    deleteFromPhonebook = deleteFromPhonebook
+                )
+                exitSelectionMode()
+                onResult(result)
+            } finally {
+                _isDeletingSelected.value = false
+            }
+        }
+    }
+
+    fun setIncludePushNameEnabled(enabled: Boolean) {
+        _includePushName.value = AppPreferences.setIncludePushNameEnabled(getApplication(), enabled)
+    }
+
+    fun setSkipGroupNotificationsEnabled(enabled: Boolean) {
+        _skipGroupNotifications.value = AppPreferences.setSkipGroupNotificationsEnabled(getApplication(), enabled)
+    }
+
+    fun setCustomGroupEnabled(enabled: Boolean) {
+        _customGroupEnabled.value = AppPreferences.setCustomGroupEnabled(getApplication(), enabled)
+    }
+
+    fun updateCustomGroupName(rawName: String): String {
+        val saved = AppPreferences.setCustomGroupName(getApplication(), rawName)
+        _customGroupName.value = saved
+        return saved
+    }
+
+    fun addToBlocklist(rawEntry: String): Boolean {
+        val added = AppPreferences.addBlocklistEntry(getApplication(), rawEntry)
+        if (added) {
+            _blocklist.value = AppPreferences.getBlocklistEntries(getApplication())
+        }
+        return added
+    }
+
+    fun removeFromBlocklist(entry: String) {
+        _blocklist.value = AppPreferences.removeBlocklistEntry(getApplication(), entry)
+    }
+
+    fun clearBlocklist() {
+        AppPreferences.clearBlocklist(getApplication())
+        _blocklist.value = emptyList()
     }
 
     fun clearAllLogs() {
@@ -274,6 +651,100 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
     fun exportContacts() {
         val list = contacts.value
         ExportManager.exportContactsToCsv(getApplication(), list)
+    }
+
+    fun setExportFolder(uri: Uri) {
+        val app = getApplication<Application>()
+        try {
+            val takeFlags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            app.contentResolver.takePersistableUriPermission(uri, takeFlags)
+        } catch (_: SecurityException) {
+            // Some providers grant session-only permission; still save URI/label gracefully
+        }
+        val label = ExportManager.formatTreeUriDisplayName(uri)
+        val uriString = uri.toString()
+        AppPreferences.setExportFolder(app, uriString, label)
+        _exportFolderUri.value = uriString
+        _exportFolderLabel.value = label
+    }
+
+    fun clearExportFolder() {
+        val app = getApplication<Application>()
+        val previous = _exportFolderUri.value
+        if (!previous.isNullOrBlank()) {
+            try {
+                val flags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                app.contentResolver.releasePersistableUriPermission(Uri.parse(previous), flags)
+            } catch (_: Exception) {
+            }
+        }
+        AppPreferences.clearExportFolder(app)
+        _exportFolderUri.value = null
+        _exportFolderLabel.value = null
+    }
+
+    fun saveExportToConfiguredFolder(
+        contactsToExport: List<Contact>,
+        fileName: String,
+        format: ExportFormat,
+        onResult: (savedFileName: String?) -> Unit
+    ) {
+        val rawUri = _exportFolderUri.value
+        if (rawUri.isNullOrBlank()) {
+            onResult(null)
+            return
+        }
+        val treeUri = Uri.parse(rawUri)
+        viewModelScope.launch {
+            val savedName = withContext(Dispatchers.IO) {
+                ExportManager.writeExportToTreeUri(
+                    context = getApplication(),
+                    treeUri = treeUri,
+                    contacts = contactsToExport,
+                    rawFileName = fileName,
+                    format = format
+                )
+            }
+            onResult(savedName)
+        }
+    }
+
+    fun saveExportToUri(
+        uri: Uri,
+        contactsToExport: List<Contact>,
+        format: ExportFormat,
+        onResult: (Boolean) -> Unit
+    ) {
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                ExportManager.writeExportToUri(getApplication(), uri, contactsToExport, format)
+            }
+            onResult(saved)
+        }
+    }
+
+    fun shareExport(
+        activityContext: Context,
+        contactsToExport: List<Contact>,
+        fileName: String,
+        format: ExportFormat,
+        channel: ShareChannel,
+        onResult: (ShareOutcome) -> Unit
+    ) {
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                ExportManager.shareExport(
+                    context = activityContext,
+                    contacts = contactsToExport,
+                    rawFileName = fileName,
+                    format = format,
+                    channel = channel
+                )
+            }
+            onResult(outcome)
+        }
     }
 
     // Gmail & Sync Settings actions
@@ -302,24 +773,34 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importFromGoogleContacts(onResult: (Int) -> Unit) {
         viewModelScope.launch {
-            val subscriptionRepo = gamalprojects.autosavecontactscrm.akramalahmadi.repositories.SubscriptionRepository(db)
+            val subscriptionRepo = gamalsolutions.gamalprojects.autosavecontactscrm.repositories.SubscriptionRepository(db)
             val account = _gmailAccount.value
-            val imported = gamalprojects.autosavecontactscrm.akramalahmadi.managers.ContactsManager.importFromGoogleContacts(getApplication(), if (account.isBlank()) null else account)
+            val imported = gamalsolutions.gamalprojects.autosavecontactscrm.managers.ContactsManager.importFromGoogleContacts(getApplication(), if (account.isBlank()) null else account)
             var count = 0
             ContactsRepository.saveMutex.withLock {
                 for ((name, phone) in imported) {
                     if (!subscriptionRepo.canSaveNewContact()) {
                         break
                     }
-                    val normalized = gamalprojects.autosavecontactscrm.akramalahmadi.managers.PhoneNumberUtils.normalize(phone)
+                    val normalized = gamalsolutions.gamalprojects.autosavecontactscrm.managers.PhoneNumberUtils.normalize(phone)
                     if (normalized.length < 7) continue
                     val existing = db.contactDao().getContactByPhone(normalized)
                         ?: db.contactDao().getAllContactsSync().firstOrNull {
-                            gamalprojects.autosavecontactscrm.akramalahmadi.managers.PhoneNumberUtils.areNumbersEqual(it.phone, phone)
+                            gamalsolutions.gamalprojects.autosavecontactscrm.managers.PhoneNumberUtils.areNumbersEqual(it.phone, phone)
                         }
                     if (existing == null) {
                         val nextId = db.settingDao().getSetting("next_customer_id")?.value?.toIntOrNull() ?: 1
-                        val clientName = "عميل $nextId"
+                        val prefix = db.settingDao().getSetting("contact_name_prefix")?.value?.trim()?.takeIf { it.isNotBlank() }
+                            ?: AppPreferences.getContactNamePrefix(getApplication())
+                        val clientName = AppPreferences.formatContactName(prefix, nextId)
+                        if (_existingContactsNamingMode.value == ExistingContactsNamingMode.RENAME_MISMATCHED &&
+                            !AppPreferences.matchesAppNamingFormat(name, prefix)
+                        ) {
+                            val nativeMatches = ContactsManager.findNativeContactsByNumber(getApplication(), phone)
+                            nativeMatches.forEach { entry ->
+                                ContactsManager.renameNativeContact(getApplication(), entry.rawContactId, clientName)
+                            }
+                        }
                         val newContact = Contact(
                             name = clientName,
                             phone = normalized,
@@ -329,11 +810,13 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         val rowId = db.contactDao().insertContactIfAbsent(newContact)
                         if (rowId <= 0L) continue
-                        db.settingDao().insertSetting(SettingEntity("next_customer_id", (nextId + 1).toString()))
+                        val updatedNextId = nextId + 1
+                        db.settingDao().insertSetting(SettingEntity("next_customer_id", updatedNextId.toString()))
+                        _nextCustomerId.value = updatedNextId
 
                         val alreadyLogged = db.logEntryDao().getAllLogsSync().any { entry ->
                             entry.status == "تم الاستيراد" &&
-                                gamalprojects.autosavecontactscrm.akramalahmadi.managers.PhoneNumberUtils.areNumbersEqual(entry.phone, phone)
+                                gamalsolutions.gamalprojects.autosavecontactscrm.managers.PhoneNumberUtils.areNumbersEqual(entry.phone, phone)
                         }
                         if (!alreadyLogged) {
                             db.logEntryDao().insertLog(
@@ -358,7 +841,7 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun exportToGoogleContacts(onResult: (Int) -> Unit) {
         viewModelScope.launch {
-            val subscriptionRepo = gamalprojects.autosavecontactscrm.akramalahmadi.repositories.SubscriptionRepository(db)
+            val subscriptionRepo = gamalsolutions.gamalprojects.autosavecontactscrm.repositories.SubscriptionRepository(db)
             val account = _gmailAccount.value
             if (account.isBlank()) {
                 onResult(-1)
@@ -368,7 +851,7 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
             val list = contacts.value
             list.forEach { contact ->
                 if (!contact.isSyncedToPhone) {
-                    val success = gamalprojects.autosavecontactscrm.akramalahmadi.managers.ContactsManager.saveToGoogleContacts(
+                    val success = gamalsolutions.gamalprojects.autosavecontactscrm.managers.ContactsManager.saveToGoogleContacts(
                         getApplication(),
                         contact.name,
                         contact.originalPhone,
@@ -380,7 +863,7 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
                         subscriptionRepo.syncSingleClientToDatabase(getApplication(), updatedContact, isDeleted = false)
                         val alreadyLogged = db.logEntryDao().getAllLogsSync().any { entry ->
                             entry.status == "تصدير ناجح" &&
-                                gamalprojects.autosavecontactscrm.akramalahmadi.managers.PhoneNumberUtils.areNumbersEqual(entry.phone, contact.originalPhone)
+                                gamalsolutions.gamalprojects.autosavecontactscrm.managers.PhoneNumberUtils.areNumbersEqual(entry.phone, contact.originalPhone)
                         }
                         if (!alreadyLogged) {
                             db.logEntryDao().insertLog(
@@ -413,7 +896,11 @@ enum class Screen {
     LOGS,
     EXPORT,
     PERMISSIONS,
-    SETTINGS
+    SETTINGS,
+    SUBSCRIPTION_DETAILS,
+    // تم تعليق الشاشة القديمة المستقلة لكود الاستعادة فقط بعد اعتماد شاشة الاستعادة عبر الإيميل أو الجوال + كود الاستعادة
+    // ACCOUNT_RECOVERY,
+    IDENTITY_RECOVERY
 }
 
 internal fun matchesContactFilter(contact: Contact, filter: String): Boolean {
@@ -448,7 +935,39 @@ internal fun matchesLogFilter(log: LogEntry, filter: String): Boolean {
                 src.contains("whatsapp", ignoreCase = true)
             )
         "مكالمة واردة" -> src == "مكالمة واردة" || src == "مكالمة صادرة" || src.contains("مكالمة")
-        "تعديل يدوي" -> src == "تعديل يدوي" || src == "حذف يدوي"
+        "تعديل يدوي" -> src == "تعديل يدوي" || src == "حذف يدوي" || src == "تفريغ يدوي"
         else -> src == filter
+    }
+}
+
+enum class ContactDateFilter(val key: String, val labelAr: String, val labelEn: String) {
+    ALL("all", "كل التواريخ", "All Dates"),
+    TODAY("today", "اليوم", "Today"),
+    LAST_7_DAYS("7d", "آخر 7 أيام", "Last 7 Days"),
+    LAST_30_DAYS("30d", "آخر 30 يوماً", "Last 30 Days")
+}
+
+internal fun matchesDateFilter(
+    contact: Contact,
+    filter: ContactDateFilter,
+    nowMillis: Long = System.currentTimeMillis()
+): Boolean {
+    if (filter == ContactDateFilter.ALL) return true
+    val activityTime = maxOf(contact.timestamp, contact.lastActivity)
+    val dayMs = 24L * 60L * 60L * 1000L
+    return when (filter) {
+        ContactDateFilter.ALL -> true
+        ContactDateFilter.TODAY -> {
+            val calNow = java.util.Calendar.getInstance().apply {
+                timeInMillis = nowMillis
+                set(java.util.Calendar.HOUR_OF_DAY, 0)
+                set(java.util.Calendar.MINUTE, 0)
+                set(java.util.Calendar.SECOND, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }
+            activityTime >= calNow.timeInMillis
+        }
+        ContactDateFilter.LAST_7_DAYS -> activityTime >= (nowMillis - 7L * dayMs)
+        ContactDateFilter.LAST_30_DAYS -> activityTime >= (nowMillis - 30L * dayMs)
     }
 }

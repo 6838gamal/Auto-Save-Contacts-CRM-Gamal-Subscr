@@ -1,12 +1,12 @@
-package gamalprojects.autosavecontactscrm.akramalahmadi.receivers
+package gamalsolutions.gamalprojects.autosavecontactscrm.receivers
 
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.provider.Telephony
 import android.util.Log
-import gamalprojects.autosavecontactscrm.akramalahmadi.database.AppDatabase
-import gamalprojects.autosavecontactscrm.akramalahmadi.repositories.ContactsRepository
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.AppDatabase
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ContactsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch

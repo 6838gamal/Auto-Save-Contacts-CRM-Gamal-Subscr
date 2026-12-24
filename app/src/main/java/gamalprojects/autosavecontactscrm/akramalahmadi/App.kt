@@ -1,12 +1,13 @@
-package gamalprojects.autosavecontactscrm.akramalahmadi
+package gamalsolutions.gamalprojects.autosavecontactscrm
 
 import android.app.Application
-import gamalprojects.autosavecontactscrm.akramalahmadi.notifications.NotificationHelper
+import gamalsolutions.gamalprojects.autosavecontactscrm.notifications.NotificationHelper
+import gamalsolutions.gamalprojects.autosavecontactscrm.services.SubscriptionRefreshJobService
 
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
         NotificationHelper.createNotificationChannels(this)
+        SubscriptionRefreshJobService.schedule(this)
     }
 }
-

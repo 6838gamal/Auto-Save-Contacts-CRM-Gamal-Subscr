@@ -1,13 +1,13 @@
-package gamalprojects.autosavecontactscrm.akramalahmadi.services
+package gamalsolutions.gamalprojects.autosavecontactscrm.services
 
 import android.accessibilityservice.AccessibilityService
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import gamalprojects.autosavecontactscrm.akramalahmadi.database.AppDatabase
-import gamalprojects.autosavecontactscrm.akramalahmadi.managers.PhoneNumberUtils
-import gamalprojects.autosavecontactscrm.akramalahmadi.managers.WhatsAppMonitoringConfig
-import gamalprojects.autosavecontactscrm.akramalahmadi.repositories.ContactsRepository
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.AppDatabase
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.PhoneNumberUtils
+import gamalsolutions.gamalprojects.autosavecontactscrm.managers.WhatsAppMonitoringConfig
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ContactsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -38,7 +38,7 @@ class ContactAccessibilityService : AccessibilityService() {
         val sourceLabel = WhatsAppMonitoringConfig.resolveAccessibilitySourceIfEnabled(applicationContext, packageName)
             ?: return
 
-        val rootNode = rootInActiveWindow ?: return
+        val rootNode = rootInActiveWindow ?: event.source ?: return
         val candidates = LinkedHashSet<String>()
         collectCandidateNumbers(rootNode, candidates)
         if (candidates.isEmpty()) return
@@ -132,10 +132,11 @@ class ContactAccessibilityService : AccessibilityService() {
 
         val text = node.text?.toString()?.trim()
         if (!text.isNullOrEmpty()) {
-            val potentialNumber = extractRawNumberIfValid(text)
-            if (potentialNumber != null) {
-                out.add(potentialNumber)
-            }
+            extractRawNumberIfValid(text)?.let { out.add(it) }
+        }
+        val contentDesc = node.contentDescription?.toString()?.trim()
+        if (!contentDesc.isNullOrEmpty() && contentDesc != text) {
+            extractRawNumberIfValid(contentDesc)?.let { out.add(it) }
         }
 
         for (i in 0 until node.childCount) {
@@ -144,16 +145,35 @@ class ContactAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Checks if a string looks specifically like a Yemen or international mobile phone number.
+     * Checks if a string looks like a Yemen, Saudi, or international mobile/phone number.
+     * Preserves leading '+' detection BEFORE stripping formatting characters (and ignores
+     * BiDi directional marks commonly inserted by WhatsApp around phone numbers).
      */
-    private fun extractRawNumberIfValid(text: String): String? {
-        // Avoid alphabetic texts
+    internal fun extractRawNumberIfValid(text: String): String? {
+        // Avoid alphabetic texts (contact names, messages)
         if (text.any { it.isLetter() }) return null
 
-        val cleaned = PhoneNumberUtils.cleanNumber(text)
-        if (cleaned.length < 8 || cleaned.length > 16) return null
+        val stripped = text
+            .replace(BIDI_AND_FORMAT_CHARS_REGEX, "")
+            .trim()
+        if (stripped.isEmpty()) return null
 
-        val plainDigits = cleaned.removePrefix("+")
+        val hasLeadingPlus = stripped.startsWith("+")
+        val plainDigits = PhoneNumberUtils.cleanNumber(stripped)
+        if (plainDigits.length < 8 || plainDigits.length > 17) return null
+
+        // Explicit international format starting with '+' (e.g. +966..., +967..., +971..., +20...)
+        if (hasLeadingPlus && plainDigits.length in 10..15) {
+            return "+$plainDigits"
+        }
+
+        // Explicit '00' international prefix (e.g. 009665..., 009677..., 009715...)
+        if (plainDigits.startsWith("00") && plainDigits.length in 12..17) {
+            val without00 = plainDigits.removePrefix("00")
+            if (without00.length in 10..15) {
+                return "+$without00"
+            }
+        }
 
         // Match Yemen Mobile 9-digit formats (77, 78, 73, 71, 70)
         if (plainDigits.length == 9 && (
@@ -164,22 +184,30 @@ class ContactAccessibilityService : AccessibilityService() {
                     plainDigits.startsWith("70")
                 )
         ) {
-            return cleaned
+            return plainDigits
         }
 
-        // Match Yemen international lengths (967xxxxxxxxx or 00967xxxxxxxxx)
-        if ((plainDigits.startsWith("967") && plainDigits.length == 12) ||
-            (plainDigits.startsWith("00967") && plainDigits.length == 14)
-        ) {
-            return cleaned
+        // Match Yemen international lengths without '+' (967xxxxxxxxx)
+        if (plainDigits.startsWith("967") && plainDigits.length == 12) {
+            return "+$plainDigits"
         }
 
-        // Match explicit international format starting with + (e.g. +966..., +20..., +971...)
-        if (cleaned.startsWith("+") && plainDigits.length in 10..15) {
-            return cleaned
+        // Match Saudi formats without '+' (9665xxxxxxxx, 9661xxxxxxxx, 05xxxxxxxx, 5xxxxxxxx)
+        if (plainDigits.startsWith("966") && plainDigits.length == 12) {
+            return "+$plainDigits"
+        }
+        if (plainDigits.startsWith("05") && plainDigits.length == 10) {
+            return plainDigits
+        }
+        if (plainDigits.startsWith("5") && plainDigits.length == 9) {
+            return plainDigits
         }
 
         return null
+    }
+
+    private companion object {
+        val BIDI_AND_FORMAT_CHARS_REGEX = Regex("[\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
     }
 
     override fun onInterrupt() {

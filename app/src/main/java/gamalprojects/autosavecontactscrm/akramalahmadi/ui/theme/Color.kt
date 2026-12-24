@@ -1,4 +1,4 @@
-package gamalprojects.autosavecontactscrm.akramalahmadi.ui.theme
+package gamalsolutions.gamalprojects.autosavecontactscrm.ui.theme
 
 import androidx.compose.ui.graphics.Color
 

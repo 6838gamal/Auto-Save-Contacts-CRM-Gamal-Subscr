@@ -1,5 +1,6 @@
-package gamalprojects.autosavecontactscrm.akramalahmadi.database
+package gamalsolutions.gamalprojects.autosavecontactscrm.database
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -45,7 +46,12 @@ data class SettingEntity(
     val value: String
 )
 
-@Entity(tableName = "subscription_codes_table")
+@Entity(
+    tableName = "subscription_codes_table",
+    indices = [
+        Index(value = ["boundAccountId"])
+    ]
+)
 data class SubscriptionCodeEntity(
     @PrimaryKey val code: String,
     val label: String = "",
@@ -60,32 +66,76 @@ data class SubscriptionCodeEntity(
     val preventDuplicatePerDevice: Boolean = true,
     val boundUserId: String? = null,
     val boundAndroidId: String? = null,
+    /**
+     * Audit & diagnostic metadata only (records public IP observed at activation/sync).
+     * MUST NEVER be used to accept or reject a subscription code.
+     */
     val boundIpAddress: String? = null,
     val boundDeviceModel: String? = null,
     val activatedAt: Long? = null,
     val expiresAt: Long? = null,
     val createdAt: Long = System.currentTimeMillis(),
-    val sourceType: String = "POSTGRES_API"
+    val sourceType: String = "POSTGRES_API",
+    val boundAccountId: String? = null,
+    val recoverySecretHash: String? = null
 )
 
-@Entity(tableName = "user_device_profiles_table")
+@Entity(
+    tableName = "user_device_profiles_table",
+    indices = [
+        Index(value = ["accountId"]),
+        Index(value = ["currentUserId"]),
+        Index(value = ["recoverySecretHash"])
+    ]
+)
 data class UserDeviceProfileEntity(
     @PrimaryKey val userId: String,
     val androidId: String,
     val installUuid: String,
-    val publicIp: String,
-    val localIp: String,
-    val locationInfo: String = "",
     val deviceModel: String,
     val osVersion: String,
-    val networkType: String,
     val activeCode: String? = null,
     val redeemedCodesHistory: String = "",
     val firstSeenAt: Long = System.currentTimeMillis(),
-    val lastSeenAt: Long = System.currentTimeMillis()
+    val lastSeenAt: Long = System.currentTimeMillis(),
+    val accountId: String? = null,
+    @ColumnInfo(defaultValue = "'pending'") val accountType: String = "pending",
+    val recoverySecretHash: String? = null,
+    @ColumnInfo(defaultValue = "'active'") val accountStatus: String = "active",
+    @ColumnInfo(defaultValue = "''") val currentUserId: String = "",
+    val subscriptionStartedAt: Long? = null,
+    val subscriptionExpiresAt: Long? = null,
+    @ColumnInfo(defaultValue = "0") val remainingMinutes: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val restoreCount: Int = 0,
+    val lastRestoredAt: Long? = null,
+    val suspendedAt: Long? = null,
+    val restoreRequestedAt: Long? = null
 )
 
-@Entity(tableName = "subscription_audit_logs_table")
+@Entity(
+    tableName = "user_network_events",
+    indices = [
+        Index(value = ["userId", "recordedAt"]),
+        Index(value = ["userId"])
+    ]
+)
+data class UserNetworkEventEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val userId: String,
+    val publicIp: String,
+    val localIp: String,
+    val locationInfo: String = "",
+    val networkType: String,
+    val recordedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "subscription_audit_logs_table",
+    indices = [
+        Index(value = ["accountId"]),
+        Index(value = ["eventType"])
+    ]
+)
 data class SubscriptionAuditLogEntity(
     @PrimaryKey(autoGenerate = true) val id: Int = 0,
     val codeEntered: String,
@@ -94,5 +144,8 @@ data class SubscriptionAuditLogEntity(
     val deviceModel: String,
     val status: String,
     val message: String,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val accountId: String? = null,
+    @ColumnInfo(defaultValue = "''") val eventType: String = "",
+    val metadataJson: String? = null
 )

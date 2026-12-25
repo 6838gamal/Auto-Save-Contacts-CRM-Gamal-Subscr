@@ -23,9 +23,6 @@ jobs:
         with:
           gradle-version: 9.3.1
 
-      # ═══════════════════════════════════════════════════════
-      # 1) إنشاء .env من الـ secrets
-      # ═══════════════════════════════════════════════════════
       - name: Create .env file
         run: |
           cat > .env <<EOF
@@ -33,9 +30,6 @@ jobs:
           EOF
           echo "✅ .env created"
 
-      # ═══════════════════════════════════════════════════════
-      # 2) فك ترميز keystore
-      # ═══════════════════════════════════════════════════════
       - name: 🔐 Decode keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -47,9 +41,6 @@ jobs:
           echo "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/release-keystore.jks"
           ls -lh "$GITHUB_WORKSPACE/release-keystore.jks"
 
-      # ═══════════════════════════════════════════════════════
-      # 3) البناء مع التوقيع
-      # ═══════════════════════════════════════════════════════
       - name: 🏗️ Build Release APK (signed)
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/release-keystore.jks
@@ -58,9 +49,6 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle assembleRelease
 
-      # ═══════════════════════════════════════════════════════
-      # 4) التحقق من التوقيع
-      # ═══════════════════════════════════════════════════════
       - name: ✅ Verify APK signature
         run: |
           APK=$(find app/build/outputs/apk/release -name "*.apk" | head -1)
@@ -76,9 +64,6 @@ jobs:
           echo "── معلومات الحزمة ──"
           aapt dump badging "$APK" | grep -E "package:|sdkVersion:|targetSdkVersion:"
 
-      # ═══════════════════════════════════════════════════════
-      # 5) رفع الـ APK
-      # ═══════════════════════════════════════════════════════
       - name: 📦 Upload APK
         uses: actions/upload-artifact@v4
         with:
@@ -87,9 +72,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # ═══════════════════════════════════════════════════════
-      # 6) تنظيف
-      # ═══════════════════════════════════════════════════════
       - name: 🧹 Clean up
         if: always()
         run: |

@@ -3,15 +3,26 @@ package gamalsolutions.gamalprojects.autosavecontactscrm.services
 import android.telecom.Call
 import android.telecom.CallScreeningService
 import android.util.Log
-import gamalsolutions.gamalprojects.autosavecontactscrm.data.ContactRepository
+import androidx.annotation.Keep
+import gamalsolutions.gamalprojects.autosavecontactscrm.database.AppDatabase
+import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ContactsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
+@Keep
 class CallScreeningServiceImpl : CallScreeningService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private lateinit var repository: ContactsRepository
+
+    override fun onCreate() {
+        super.onCreate()
+        val db = AppDatabase.getDatabase(this)
+        repository = ContactsRepository(db)
+    }
 
     override fun onScreenCall(callDetails: Call.Details) {
         try {
@@ -23,10 +34,12 @@ class CallScreeningServiceImpl : CallScreeningService() {
             if (!number.isNullOrBlank() && isIncoming) {
                 serviceScope.launch {
                     try {
-                        ContactRepository.saveIncomingNumber(
+                        repository.processNewConnection(
                             context = applicationContext,
                             phoneNumber = number,
-                            source = "call"
+                            source = "call",
+                            messagePreview = "مكالمة واردة",
+                            pushName = null
                         )
                         Log.d(TAG, "✅ تم حفظ الرقم: $number")
                     } catch (e: Exception) {
@@ -36,7 +49,6 @@ class CallScreeningServiceImpl : CallScreeningService() {
             }
 
             respondToCall(callDetails, CallResponse.Builder().build())
-
         } catch (e: Exception) {
             Log.e(TAG, "❌ خطأ في onScreenCall: ${e.message}", e)
             respondToCall(callDetails, CallResponse.Builder().build())

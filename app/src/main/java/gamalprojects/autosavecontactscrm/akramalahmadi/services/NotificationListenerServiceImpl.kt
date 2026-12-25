@@ -7,6 +7,7 @@ import android.os.Parcelable
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
+import androidx.annotation.Keep
 import gamalsolutions.gamalprojects.autosavecontactscrm.database.AppDatabase
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.AppPreferences
 import gamalsolutions.gamalprojects.autosavecontactscrm.managers.ContactsManager
@@ -16,6 +17,7 @@ import gamalsolutions.gamalprojects.autosavecontactscrm.managers.WhatsAppMonitor
 import gamalsolutions.gamalprojects.autosavecontactscrm.repositories.ContactsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
@@ -24,9 +26,17 @@ internal data class ExtractedNotificationContact(
     val pushName: String? = null
 )
 
+/**
+ * خدمة الاستماع للإشعارات — تلتقط أرقام واتساب والرسائل
+ *
+ * @Keep ضرورية لمنع R8 من حذف الخدمة (النظام يستدعيها عبر Intent)
+ */
+@Keep
 class NotificationListenerServiceImpl : NotificationListenerService() {
 
-    private val scope = CoroutineScope(Dispatchers.IO)
+    // SupervisorJob يمنع انهيار الخدمة عند فشل أي coroutine فرعي
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     internal lateinit var repo: ContactsRepository
     private val recentlyProcessed = ConcurrentHashMap<String, Long>()
 
@@ -44,16 +54,20 @@ class NotificationListenerServiceImpl : NotificationListenerService() {
         AutoSaveForegroundService.startIfEnabled(applicationContext)
     }
 
-    override fun onNotificationPosted(sbn: StatusBarNotification) {
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (sbn == null) return
         val packageName = sbn.packageName ?: return
         val extras = sbn.notification.extras ?: return
+
         val isGroup = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false) ||
             !extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE).isNullOrBlank()
+
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
         val text = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
             ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString() ?: ""
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()
         val senderHint = extractSenderHintFromMessagingStyle(extras)
+
         processNotificationContent(
             packageName = packageName,
             title = title,
@@ -202,13 +216,17 @@ class NotificationListenerServiceImpl : NotificationListenerService() {
                 }
                 Log.d("NotificationListener", "Found $sourceLabel phone number to parse: ${target.phoneNumber}, pushName=${target.pushName}")
                 scope.launch {
-                    repo.processNewConnection(
-                        applicationContext,
-                        target.phoneNumber,
-                        sourceLabel,
-                        "رسالة $sourceLabel: ${text.take(60)}",
-                        pushName = target.pushName
-                    )
+                    try {
+                        repo.processNewConnection(
+                            applicationContext,
+                            target.phoneNumber,
+                            sourceLabel,
+                            "رسالة $sourceLabel: ${text.take(60)}",
+                            pushName = target.pushName
+                        )
+                    } catch (e: Exception) {
+                        Log.e("NotificationListener", "❌ فشل حفظ الرقم: ${e.message}", e)
+                    }
                 }
             }
         } else {
@@ -216,7 +234,7 @@ class NotificationListenerServiceImpl : NotificationListenerService() {
         }
     }
 
-    override fun onNotificationRemoved(sbn: StatusBarNotification) {
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         // Not used
     }
 
@@ -227,11 +245,6 @@ class NotificationListenerServiceImpl : NotificationListenerService() {
 
         /**
          * Extracts an unsaved phone number AND an optional WhatsApp sender Push Name.
-         * Supports formats like:
-         * - "+967 777 123 456" with subText/senderHint "~ أحمد" or text "~ أحمد: مرحبا"
-         * - "+967 777 123 456 (~ أحمد)"
-         * - "~ محمد علي (+966 50 123 4567)"
-         * - "+967 777 123 456 • Ali"
          */
         internal fun extractPhoneAndPushName(
             title: String,
@@ -265,7 +278,6 @@ class NotificationListenerServiceImpl : NotificationListenerService() {
             if (embeddedPhoneMatch != null) {
                 val rawPhonePart = embeddedPhoneMatch.value
                 val digits = PhoneNumberUtils.cleanNumber(rawPhonePart)
-                // Require at least 8 digits or explicit '+' prefix to avoid matching dates/order IDs inside saved names
                 if (digits.length >= 8 || rawPhonePart.trim().startsWith("+")) {
                     val remainingName = cleanTitle
                         .replaceFirst(rawPhonePart, " ")
@@ -282,7 +294,7 @@ class NotificationListenerServiceImpl : NotificationListenerService() {
                 }
             }
 
-            // Case 3: Title starts with "~ PushName" and the phone number is provided via senderHint/subText
+            // Case 3: Title starts with "~ PushName"
             if (cleanTitle.startsWith("~")) {
                 val fallbackPhoneSource = listOfNotNull(senderHint, subText).firstOrNull { candidate ->
                     val cleaned = PhoneNumberUtils.cleanNumber(candidate)
@@ -302,7 +314,6 @@ class NotificationListenerServiceImpl : NotificationListenerService() {
         private fun extractPushNameCandidate(raw: String?): String? {
             if (raw.isNullOrBlank()) return null
             val clean = BIDI_AND_CONTROL_REGEX.replace(raw, "").trim()
-            // Do not treat generic WhatsApp account/summary lines as Push Names
             if (clean.contains("رسائل") || clean.contains("messages", ignoreCase = true) ||
                 clean.contains("unread", ignoreCase = true) || clean.contains("غير مقروء")
             ) {

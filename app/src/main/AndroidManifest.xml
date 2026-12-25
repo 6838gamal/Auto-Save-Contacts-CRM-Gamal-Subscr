@@ -2,9 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- ═══════════════════════════════════════════════════════ -->
-    <!-- ✅ أذونات آمنة (لا تسبب حظر Play Protect) -->
-    <!-- ═══════════════════════════════════════════════════════ -->
+    <!-- ✅ أذونات آمنة -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
@@ -13,19 +11,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-
-    <!-- ⚠️ اختياري: للمكالمات (أقل خطورة من READ_CALL_LOG) -->
     <uses-permission android:name="android.permission.CALL_SCREENING" />
 
-    <!-- ═══════════════════════════════════════════════════════ -->
-    <!-- ❌ تم حذف الأذونات الخطيرة التي تسبب الحظر: -->
-    <!--   - READ_SMS / RECEIVE_SMS (نمط سرقة OTP) -->
-    <!--   - READ_CALL_LOG / READ_PHONE_STATE (نمط مراقبة) -->
-    <!--   - REQUEST_IGNORE_BATTERY_OPTIMIZATIONS (نمط برمجيات خبيثة) -->
-    <!--   - RECEIVE_BOOT_COMPLETED (يزيد الشبهة) -->
-    <!-- ═══════════════════════════════════════════════════════ -->
-
-    <!-- ✅ رؤية الحزم (للكشف عن واتساب و SMS) -->
     <queries>
         <package android:name="com.whatsapp" />
         <package android:name="com.whatsapp.w4b" />
@@ -57,9 +44,6 @@
             </intent-filter>
         </activity>
 
-        <!-- ═══════════════════════════════════════════════════════ -->
-        <!-- Foreground Service — العمل في الخلفية -->
-        <!-- ═══════════════════════════════════════════════════════ -->
         <service
             android:name=".services.AutoSaveForegroundService"
             android:enabled="true"
@@ -71,9 +55,6 @@
                 android:value="مزامنة جهات الاتصال تلقائياً مع CRM" />
         </service>
 
-        <!-- ═══════════════════════════════════════════════════════ -->
-        <!-- ✅ NotificationListenerService — لالتقاط أرقام واتساب و SMS -->
-        <!-- ═══════════════════════════════════════════════════════ -->
         <service
             android:name=".services.NotificationListenerServiceImpl"
             android:label="مزامنة جهات الاتصال"
@@ -84,9 +65,6 @@
             </intent-filter>
         </service>
 
-        <!-- ═══════════════════════════════════════════════════════ -->
-        <!-- ✅ CallScreeningService — بديل آمن لـ READ_CALL_LOG -->
-        <!-- ═══════════════════════════════════════════════════════ -->
         <service
             android:name=".services.CallScreeningServiceImpl"
             android:permission="android.permission.BIND_SCREENING_SERVICE"
@@ -96,15 +74,6 @@
             </intent-filter>
         </service>
 
-        <!-- ❌ تم حذف ContactAccessibilityService نهائياً -->
-        <!-- ❌ تم حذف CallReceiver (PHONE_STATE) -->
-        <!-- ❌ تم حذف SmsReceiver (SMS_RECEIVED) -->
-        <!-- ❌ تم حذف BootReceiver (BOOT_COMPLETED) -->
-        <!-- ❌ تم حذف ServiceRestartReceiver -->
-
-        <!-- ═══════════════════════════════════════════════════════ -->
-        <!-- FileProvider — لتصدير التقارير -->
-        <!-- ═══════════════════════════════════════════════════════ -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

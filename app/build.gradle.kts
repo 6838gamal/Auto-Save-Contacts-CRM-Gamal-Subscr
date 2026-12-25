@@ -7,11 +7,11 @@ plugins {
 }
 
 android {
-  namespace = "gamalprojects.autosavecontactscrm.akramalahmadi"
+  namespace = "gamalsolutions.gamalprojects.autosavecontactscrm"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "gamalprojects.autosavecontactscrm.akramalahmadi"
+    applicationId = "gamalsolutions.gamalprojects.autosavecontactscrm"
     minSdk = 24
     targetSdk = 36
     versionCode = 1
@@ -20,9 +20,6 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
-  // ═══════════════════════════════════════════════════════
-  // ✅ تفعيل التوقيع
-  // ═══════════════════════════════════════════════════════
   signingConfigs {
     create("release") {
       val keystorePath = System.getenv("KEYSTORE_PATH")
@@ -47,11 +44,9 @@ android {
         getDefaultProguardFile("proguard-android-optimize.txt"),
         "proguard-rules.pro"
       )
-      // ✅ التوقيع مفعّل
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
-      // Android يوفر debug keystore تلقائياً — لا حاجة لإعداد
     }
   }
 
